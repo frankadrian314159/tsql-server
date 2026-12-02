@@ -19,6 +19,7 @@ pub mod engine;
 pub mod error;
 pub mod inspect;
 pub mod lexer;
+pub mod limits;
 pub mod mask;
 pub mod mssqlbak;
 pub mod mtf;

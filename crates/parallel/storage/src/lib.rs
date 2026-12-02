@@ -734,7 +734,13 @@ pub async fn spawn(node: ShardNode, addr: SocketAddr) -> std::io::Result<Running
 pub async fn spawn_on(node: ShardNode, listener: tokio::net::TcpListener) -> std::io::Result<RunningShard> {
     let local = listener.local_addr()?;
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-    let incoming = tonic::transport::server::TcpIncoming::from(listener).with_nodelay(Some(true));
+    // (the library asks again at once after a connection that it could not accept)
+    let incoming = tonic::transport::server::TcpIncoming::from(listener).with_nodelay(Some(true)).then(|next| async move {
+        if let Err(e) = &next {
+            tokio::time::sleep(tsql_server::limits::accept_pause(e)).await;
+        }
+        next
+    });
     let server = node.server().clone();
     let replica = node.replica().cloned();
     let control = node.control();

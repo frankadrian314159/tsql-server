@@ -209,6 +209,11 @@ cargo test --workspace    # the same, plus the cluster crates (crates/parallel; 
 cargo clippy              # lint
 ```
 
+The cluster tests start many nodes at once and need more open files than macOS allows by default, so on macOS cargo starts
+tests (and `cargo run` programs) with the limit raised to 4,096 ([.cargo/config.toml](.cargo/config.toml)); the servers raise
+their own limit when they start, and wait instead of spinning when they have none left. GitHub runs the tests on a Mac
+with Apple Silicon at each push and pull request ([workflow](.github/workflows/macos.yml)).
+
 Tests are grouped by area: `datatypes`, `queries`, `dml`, `programmability`, `functions`, `ddl_catalog`, `views_dml`,
 `isolation` (real threads), `persistence` (crash simulation, torn log tails), `tools` (introspection, CSV, scripts), `cli` (the shell as a process), `tds` (a tiberius client against the listener), `tds_raw` (protocol-level RPC, prepared statements, server cursors, transaction-manager requests), `tds_bulk` (bulk load), `paging` (data far larger than the buffer
 pool, eviction of uncommitted pages, crash during a checkpoint, overflow rows, space reuse), `security`, `optimizer`

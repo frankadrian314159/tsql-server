@@ -3,3 +3,8 @@
 # limits that SQL Server allows (32 levels of procedure calls).
 [env]
 RUST_MIN_STACK = "67108864"
+
+# macOS lets a process open 256 files unless told otherwise, and the cluster tests, which run many nodes at once, need
+# more: what cargo runs there (tests included) is started with up to 4096, where the system allows that.
+[target.'cfg(target_os = "macos")']
+runner = ["sh", "-c", 'ulimit -S -n 4096; exec "$0" "$@"']

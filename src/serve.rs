@@ -39,6 +39,7 @@ fn usage() -> ! {
 }
 
 fn main() {
+    tsql_server::limits::raise_open_files();
     let mut dir: Option<String> = None;
     let mut port: u16 = 1433;
     let mut bind = "127.0.0.1".to_string();

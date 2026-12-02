@@ -1,0 +1,10 @@
+name: macOS
+on: [push, pull_request, workflow_dispatch]
+jobs:
+  test:
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+      # (every test program is run, so that one run shows all that fails)
+      - run: cargo test --locked --workspace --no-fail-fast

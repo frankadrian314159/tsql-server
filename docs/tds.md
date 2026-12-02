@@ -54,6 +54,10 @@ on its own threads (one per client) and returns a handle with `local_addr()`, `w
   page 1252.
 * Each connection is served by its own thread and owns one engine session, so isolation levels, locks, blocking
   and deadlocks behave as they do between two shells. A panic in a connection thread closes its socket.
+* Each client takes two file descriptors, so the number of files that the system lets a process open limits the number of
+  clients (about 125 with macOS's 256, 500 with Linux's 1024). Beyond it a new client waits until another leaves; the
+  listener tries again twenty times a second. On macOS `tsql-serve` raises its own limit when it starts, to what the system
+  allows up to 10,240; elsewhere raise it before starting (`ulimit -n 4096`).
 * Packets above the negotiated size are split; a message is limited to 256 MiB; a client that connects and sends
   nothing is dropped after 30 seconds, and an unrecognised packet type closes the connection.
 
