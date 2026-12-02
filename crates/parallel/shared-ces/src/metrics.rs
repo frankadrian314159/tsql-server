@@ -187,8 +187,14 @@ pub fn serve_http(addr: &str, render: impl Fn() -> String + Send + Sync + 'stati
     std::thread::Builder::new()
         .name("tsql-metrics-http".into())
         .spawn(move || {
-            for stream in listener.incoming().flatten() {
-                let mut stream = stream;
+            for stream in listener.incoming() {
+                let mut stream = match stream {
+                    Ok(stream) => stream,
+                    Err(e) => {
+                        std::thread::sleep(tsql_server::limits::accept_pause(&e));
+                        continue;
+                    }
+                };
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                 let mut line = String::new();
                 if BufReader::new(&stream).read_line(&mut line).is_err() {

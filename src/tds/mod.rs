@@ -1420,7 +1420,13 @@ impl Listener {
                 if stop2.load(Ordering::SeqCst) {
                     break;
                 }
-                let Ok(stream) = stream else { continue };
+                let stream = match stream {
+                    Ok(stream) => stream,
+                    Err(e) => {
+                        std::thread::sleep(crate::limits::accept_pause(&e));
+                        continue;
+                    }
+                };
                 let id = next_id.fetch_add(1, Ordering::SeqCst);
                 if let Ok(c) = stream.try_clone() {
                     clients2.lock().unwrap().insert(id, c);

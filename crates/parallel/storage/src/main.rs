@@ -34,6 +34,7 @@ fn usage() -> ! {
 
 #[tokio::main]
 async fn main() {
+    tsql_server::limits::raise_open_files();
     let mut id: Option<u32> = None;
     let mut listen: Option<SocketAddr> = None;
     let mut data: Option<String> = None;

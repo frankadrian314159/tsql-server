@@ -45,6 +45,7 @@ fn fail(why: impl std::fmt::Display) -> ! {
 }
 
 fn main() {
+    tsql_server::limits::raise_open_files();
     let mut config: Option<String> = None;
     let mut show_plan = false;
     let mut state: Option<String> = None;
