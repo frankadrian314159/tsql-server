@@ -5,6 +5,10 @@ use std::thread;
 use tsql_server::Connection;
 use std::time::{Duration, Instant};
 
+/// `DBCC FREEPROCCACHE` empties the parsed batches of the whole process, so the tests that use it or look at them do not
+/// overlap (a slow machine, a CI runner say, would otherwise have one empty the cache between the other's two steps).
+static CACHE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn waitfor_really_waits() {
     let mut c = conn();
@@ -132,6 +136,7 @@ fn query_statistics_count_executions() {
 
 #[test]
 fn repeated_batches_are_parsed_once_and_dbcc_empties_the_cache() {
+    let _alone = CACHE.lock().unwrap_or_else(|e| e.into_inner());
     let mut c = conn();
     for _ in 0..3 {
         exec(&mut c, "SELECT 777 AS cached_marker");
@@ -151,6 +156,7 @@ fn repeated_batches_are_parsed_once_and_dbcc_empties_the_cache() {
 
 #[test]
 fn query_statistics_add_up_across_sessions_and_survive_a_session_ending() {
+    let _alone = CACHE.lock().unwrap_or_else(|e| e.into_inner());
     let s = server();
     let mut watcher = s.connect();
     let q = "SELECT 5151 AS stats_marker";
@@ -220,9 +226,12 @@ fn read_only_transactions_leave_no_trace_and_a_waiting_writer_is_woken_when_the_
 #[test]
 fn create_database_accepts_the_full_script_ssms_generates() {
     let mut c = conn();
+    // (a folder that every machine has: the server checks that the folders of the files exist)
+    let d = std::env::temp_dir().display().to_string().replace(char::from(92), "/");
+    let d = d.trim_end_matches('/');
     exec(
         &mut c,
-        "CREATE DATABASE [X]\r\n CONTAINMENT = NONE\r\n ON  PRIMARY \r\n( NAME = N'X', FILENAME = N'C:/tmp/xdata' , SIZE = 1024KB , FILEGROWTH = 10%), \r\n FILEGROUP [X2] \r\n( NAME = N'X2', FILENAME = N'C:/tmp/xdata2' , SIZE = 1024KB , FILEGROWTH = 10%)\r\n LOG ON \r\n( NAME = N'X_log', FILENAME = N'C:/tmp/xlog' , SIZE = 1024KB , FILEGROWTH = 10%)\r\n WITH LEDGER = OFF",
+        &format!("CREATE DATABASE [X]\r\n CONTAINMENT = NONE\r\n ON  PRIMARY \r\n( NAME = N'X', FILENAME = N'{d}/xdata' , SIZE = 1024KB , FILEGROWTH = 10%), \r\n FILEGROUP [X2] \r\n( NAME = N'X2', FILENAME = N'{d}/xdata2' , SIZE = 1024KB , FILEGROWTH = 10%)\r\n LOG ON \r\n( NAME = N'X_log', FILENAME = N'{d}/xlog' , SIZE = 1024KB , FILEGROWTH = 10%)\r\n WITH LEDGER = OFF"),
     );
     assert_eq!(scalar(&mut c, "SELECT COUNT(*) FROM sys.databases WHERE name = 'X'"), "1");
 }
