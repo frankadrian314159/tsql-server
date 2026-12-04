@@ -227,8 +227,11 @@ fn list_tables<R: Read + Seek>(ex: mssqlbak::Expanded<R>) {
             Ok(r) => {
                 total += r.rows.len();
                 let flag = if r.rows.len() as u64 != t.rows { bad += 1; "  <-- the catalog says " } else { "" };
-                let skipped: Vec<String> = r.skipped.iter().map(|(c, n)| format!("{}: {}", c, n)).collect();
+                let skipped: Vec<String> = r.skipped.iter().map(|(c, s)| format!("{}: {}", c, s.count)).collect();
                 println!("{:<44} {:>3} column(s) {:>8} row(s){}{}{}", format!("{}.{}", t.schema, t.name), t.cols.len(), r.rows.len(), flag, if flag.is_empty() { String::new() } else { t.rows.to_string() }, if skipped.is_empty() { String::new() } else { format!("  not decoded: {}", skipped.join(", ")) });
+                for (c, s) in &r.skipped {
+                    println!("    {}: {}", c, s.describe());
+                }
             }
             Err(e) => {
                 bad += 1;

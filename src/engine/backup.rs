@@ -672,8 +672,8 @@ impl<'a> Engine<'a> {
                     report.rows,
                     started.elapsed().as_secs_f64()
                 )));
-                for (table, col, n) in &report.skipped {
-                    self.emit(Event::Message(format!("Warning: {} value(s) of {}.{} are stored in a form that is not read yet (large objects, XML) and were set to NULL.", n, table, col)));
+                for w in report.data_warnings() {
+                    self.emit(Event::Message(w));
                 }
                 self.emit(Event::Message(format!(
                     "Created {} primary/unique key(s), {} index(es), {} XML index(es), {} spatial index(es), {} full-text catalog(s), {} full-text index(es), {} foreign key(s), {} default(s) and {} check constraint(s).",
@@ -1027,9 +1027,7 @@ impl BackupSource {
                 bad_media(path, &why)
             })?;
             notes.push(format!("Read the SQL Server backup of database '{}': {} table(s), {} row(s).", report.database, report.tables, report.rows));
-            for (table, col, n) in &report.skipped {
-                notes.push(format!("Warning: {} value(s) of {}.{} are stored in a form that is not read yet (large objects, XML) and were set to NULL.", n, table, col));
-            }
+            notes.extend(report.data_warnings());
             for p in report.problems.iter().take(30) {
                 notes.push(format!("Warning: {}.", p));
             }

@@ -2243,7 +2243,7 @@ impl Parser {
                     "OPEN" | "CLOSE" | "DEALLOCATE" => {
                         let op = self.advance_up();
                         self.accept_kw("GLOBAL");
-                        Ok(Stmt::CursorOp { op, name: self.ident()?.to_lowercase() })
+                        Ok(Stmt::CursorOp { op, name: self.cursor_name()? })
                     }
                     "FETCH" => self.st_fetch(),
                     "EXEC" | "EXECUTE" if self.peek_kw(1, &["AS"]) && self.peek_kw(2, &["USER", "LOGIN"]) => {
@@ -3024,23 +3024,7 @@ impl Parser {
             } else {
                 let name = self.ident()?.to_lowercase();
                 self.expect_kw("CURSOR")?;
-                while !self.is_kw("FOR") {
-                    if self.is_eof() {
-                        return Err(self.err());
-                    }
-                    self.i += 1;
-                }
-                self.expect_kw("FOR")?;
-                let q = self.query()?;
-                if self.is_kw("FOR") && self.peek_kw(1, &["UPDATE", "READ"]) {
-                    self.i += 2;
-                    if self.accept_kw("OF") {
-                        self.ident()?;
-                        while self.accept_op(",") {
-                            self.ident()?;
-                        }
-                    }
-                }
+                let q = self.cursor_query()?;
                 return Ok(Stmt::DeclareCursor { name, query: Rc::new(q) });
             }
             if !self.accept_op(",") {
@@ -3048,6 +3032,30 @@ impl Parser {
             }
         }
         Ok(Stmt::Declare(decls))
+    }
+
+    /// What follows `CURSOR`: the options (`LOCAL`, `FAST_FORWARD`, ...), which are accepted and not acted on, `FOR` and the
+    /// query, and `FOR READ ONLY` or `FOR UPDATE [OF columns]`.
+    fn cursor_query(&mut self) -> R<Query> {
+        while !self.is_kw("FOR") {
+            if self.is_eof() {
+                return Err(self.err());
+            }
+            self.i += 1;
+        }
+        self.expect_kw("FOR")?;
+        let q = self.query()?;
+        if self.is_kw("FOR") && self.peek_kw(1, &["UPDATE", "READ"]) {
+            self.i += 2;
+            self.accept_kw("ONLY");
+            if self.accept_kw("OF") {
+                self.ident()?;
+                while self.accept_op(",") {
+                    self.ident()?;
+                }
+            }
+        }
+        Ok(q)
     }
 
     fn st_set(&mut self) -> R<Stmt> {
@@ -3063,8 +3071,7 @@ impl Parser {
             let op = self.assign_op().ok_or_else(|| self.err())?;
             if self.is_kw("CURSOR") {
                 self.i += 1;
-                self.expect_kw("FOR")?;
-                return Ok(Stmt::SetCursorVar { var: v.to_lowercase(), query: Box::new(self.query()?) });
+                return Ok(Stmt::SetCursorVar { var: v.to_lowercase(), query: Box::new(self.cursor_query()?) });
             }
             return Ok(Stmt::Set { var: v.to_lowercase(), op, e: self.expr()? });
         }
@@ -3189,6 +3196,15 @@ impl Parser {
         Ok(stmts)
     }
 
+    /// The name of a cursor, or a cursor variable.
+    fn cursor_name(&mut self) -> R<String> {
+        if let Some(v) = self.var_tok() {
+            self.i += 1;
+            return Ok(v.to_lowercase());
+        }
+        Ok(self.ident()?.to_lowercase())
+    }
+
     fn st_fetch(&mut self) -> R<Stmt> {
         self.i += 1;
         let mut orient = "NEXT".to_string();
@@ -3201,7 +3217,7 @@ impl Parser {
         }
         self.accept_kw("FROM");
         self.accept_kw("GLOBAL");
-        let name = self.ident()?.to_lowercase();
+        let name = self.cursor_name()?;
         let mut into = None;
         if self.accept_kw("INTO") {
             let mut v = vec![];
