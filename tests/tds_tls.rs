@@ -160,3 +160,64 @@ fn beyond_this_machine_every_session_must_be_encrypted() {
     assert!(config("--tls-cert server.pem").unwrap_err().contains("go together"));
     assert!(config("--tls-cert none.pem --tls-key none.key").unwrap_err().contains("cannot set up TLS"));
 }
+
+/// Windows' SqlClient closes the connection on a TLS record that holds the end of one TDS packet and the start of the next
+/// (tiberius reads it happily), so the records the server sends are looked at on the way: none may be larger than a packet.
+#[tokio::test(flavor = "current_thread")]
+async fn each_tds_packet_is_sent_in_a_tls_record_of_its_own() {
+    use std::io::{Read, Write};
+    use std::sync::{Arc, Mutex};
+
+    let l = start(Encryption::Required);
+    // a proxy in front of the server that keeps what the server sends
+    let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = proxy.local_addr().unwrap().port();
+    let server = l.local_addr();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let keep = seen.clone();
+    std::thread::spawn(move || {
+        let (client, _) = proxy.accept().unwrap();
+        let upstream = std::net::TcpStream::connect(server).unwrap();
+        let (mut from_client, mut to_server) = (client.try_clone().unwrap(), upstream.try_clone().unwrap());
+        std::thread::spawn(move || std::io::copy(&mut from_client, &mut to_server));
+        let (mut from_server, mut to_client) = (upstream, client);
+        let mut buf = [0u8; 8192];
+        while let Ok(n @ 1..) = from_server.read(&mut buf) {
+            keep.lock().unwrap().extend_from_slice(&buf[..n]);
+            if to_client.write_all(&buf[..n]).is_err() {
+                break;
+            }
+        }
+    });
+
+    let mut cfg = Config::new();
+    cfg.host("127.0.0.1");
+    cfg.port(port);
+    cfg.authentication(AuthMethod::sql_server("sa", "Str0ng!pw"));
+    cfg.encryption(EncryptionLevel::Required);
+    cfg.trust_cert();
+    let tcp = TcpStream::connect(cfg.get_addr()).await.unwrap();
+    let mut c = Client::connect(cfg, tcp.compat_write()).await.unwrap();
+    let rows = c.simple_query("SELECT REPLICATE(CAST('x' AS varchar(max)), 100000) AS big").await.unwrap().into_first_result().await.unwrap();
+    assert_eq!(rows[0].get::<&str, _>("big").unwrap().len(), 100000);
+    l.shutdown();
+
+    let bytes = seen.lock().unwrap().clone();
+    let (mut at, mut records, mut largest) = (0, 0, 0);
+    while at + 5 <= bytes.len() {
+        let b = &bytes[at..];
+        if matches!(b[0], 0x14..=0x17) {
+            // a TLS record: type, version, length
+            let len = u16::from_be_bytes([b[3], b[4]]) as usize;
+            records += 1;
+            largest = largest.max(len);
+            at += 5 + len;
+        } else {
+            // a TDS packet (the handshake travels in these)
+            at += (u16::from_be_bytes([b[2], b[3]]) as usize).max(8);
+        }
+    }
+    // tiberius asks for packets of 4096 bytes; a record adds a few dozen bytes to what it encrypts
+    assert!(largest <= 4096 + 64, "a TLS record of {largest} bytes holds more than one packet");
+    assert!(records > 20, "{records} records");
+}

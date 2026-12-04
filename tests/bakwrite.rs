@@ -200,3 +200,35 @@ fn adventureworks_restored_backed_up_and_restored_again_is_identical() {
     assert!(a.len() > 100);
     compare(&a, &b);
 }
+
+/// The actions of foreign keys and the constraints that are disabled are bits of a constraint's status in a SQL Server
+/// backup.
+#[test]
+fn referential_actions_and_disabled_constraints_survive_a_sql_server_backup() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fk.bak").to_string_lossy().replace('\\', "/");
+    let mut c = conn();
+    exec(&mut c, "CREATE DATABASE src; USE src");
+    exec(&mut c, "CREATE TABLE p (id INT NOT NULL PRIMARY KEY)");
+    exec(&mut c, "CREATE TABLE c (
+        a INT NULL CONSTRAINT fk_a REFERENCES p (id) ON DELETE CASCADE,
+        b INT NULL CONSTRAINT fk_b REFERENCES p (id) ON UPDATE CASCADE,
+        d INT NULL CONSTRAINT fk_d REFERENCES p (id) ON DELETE SET NULL ON UPDATE CASCADE,
+        e INT NULL CONSTRAINT df_e DEFAULT (1) CONSTRAINT fk_e REFERENCES p (id) ON DELETE SET DEFAULT ON UPDATE SET NULL,
+        f INT NULL CONSTRAINT fk_off REFERENCES p (id),
+        g INT NULL CONSTRAINT ck_off CHECK (g > 0),
+        h INT NULL CONSTRAINT ck_on CHECK (h > 0))");
+    exec(&mut c, "ALTER TABLE c NOCHECK CONSTRAINT fk_off; ALTER TABLE c NOCHECK CONSTRAINT ck_off");
+    exec(&mut c, "INSERT p VALUES (1); INSERT c VALUES (1, 1, 1, 1, 99, -5, 5)");
+    let keys = "SELECT name, delete_referential_action_desc, update_referential_action_desc, is_disabled FROM sys.foreign_keys ORDER BY name";
+    let checks = "SELECT name, is_disabled FROM sys.check_constraints ORDER BY name";
+    let before = (rows(&mut c, keys), rows(&mut c, checks));
+    assert_eq!(before.0.len(), 5);
+    exec(&mut c, &format!("USE master; BACKUP DATABASE src TO DISK = '{}' WITH SQL_SERVER_FORMAT", path));
+    exec(&mut c, &format!("RESTORE DATABASE dst FROM DISK = '{}'", path));
+    exec(&mut c, "USE dst");
+    assert_eq!((rows(&mut c, keys), rows(&mut c, checks)), before);
+    // the disabled ones stay unenforced, the others are enforced
+    exec(&mut c, "INSERT c VALUES (1, 1, 1, 1, 98, -6, 6)");
+    assert_eq!(err_no(&mut c, "INSERT c (h) VALUES (-1)"), 547);
+}

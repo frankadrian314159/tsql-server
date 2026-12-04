@@ -15,7 +15,10 @@
 //! locks the rows the checks looked at across shards, so two sessions at once can still produce an orphan (a child inserted
 //! while its parent is deleted). A foreign key whose parent is the same table works (the rows of one statement may refer to
 //! each other). `ON UPDATE` actions other than `NO ACTION`, and `SET DEFAULT`, are not supported.
+//!
+//! The control node's engine is told of the keys too, so that the catalog views list them; it does not enforce them.
 use crate::*;
+use tsql_server::ListedForeignKey;
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum FkAction {
@@ -65,6 +68,46 @@ fn items_of(cols: &[String]) -> Vec<SelectItem> {
 const CHUNK: usize = 400;
 
 impl Cluster {
+    /// The foreign keys, to change them: the mirror's list is then out of date.
+    pub(crate) fn fks_mut(&self) -> std::sync::MutexGuard<'_, Vec<FkDef>> {
+        let fks = self.fks.lock().unwrap_or_else(|e| e.into_inner());
+        self.fks_listed.store(false, std::sync::atomic::Ordering::Release);
+        fks
+    }
+
+    /// Give the mirror, whose catalog views answer for the cluster, the foreign keys to list (it does not enforce them:
+    /// this node does). Does nothing while its list is up to date.
+    pub(crate) fn list_fks_for_catalog(&self) {
+        use std::sync::atomic::Ordering;
+        if self.fks_listed.load(Ordering::Acquire) {
+            return;
+        }
+        // (the lock is held while the list is given, so that a change cannot be lost between the two)
+        let fks = self.fks.lock().unwrap_or_else(|e| e.into_inner());
+        let tables = self.tables.lock().unwrap_or_else(|e| e.into_inner());
+        // (database, schema, table) of a table's name
+        let parts = |id: &str| -> Option<(String, String, String)> {
+            let name = &tables.get(id)?.name;
+            let at = |back: usize| name.len().checked_sub(back).map(|i| name[i].clone()).filter(|p| !p.is_empty());
+            Some((at(3).unwrap_or_else(|| "master".into()), at(2).unwrap_or_else(|| "dbo".into()), at(1)?))
+        };
+        let listed: Vec<ListedForeignKey> = fks
+            .iter()
+            .filter_map(|f| {
+                let (database, schema, table) = parts(&f.child)?;
+                let (_, ref_schema, ref_table) = parts(&f.parent)?;
+                let on_delete = match f.on_delete {
+                    FkAction::NoAction => "NO ACTION",
+                    FkAction::Cascade => "CASCADE",
+                    FkAction::SetNull => "SET NULL",
+                };
+                Some(ListedForeignKey { database, schema, table, name: f.name.clone(), columns: f.child_cols.clone(), ref_schema, ref_table, ref_columns: f.parent_cols.clone(), on_delete: on_delete.into() })
+            })
+            .collect();
+        self.mirror.list_foreign_keys(&listed);
+        self.fks_listed.store(true, Ordering::Release);
+    }
+
     pub(crate) fn fks_of_child(&self, id: &str) -> Vec<FkDef> {
         self.fks.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|f| f.child == id).cloned().collect()
     }

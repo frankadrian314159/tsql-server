@@ -298,7 +298,7 @@ impl ClusterSession {
             self.cluster.tables.lock().unwrap_or_else(|e| e.into_inner()).retain(|k, _| !k.starts_with(&prefix));
             self.cluster.views.lock().unwrap_or_else(|e| e.into_inner()).retain(|k, _| !k.starts_with(&prefix));
             self.cluster.proc_routes.lock().unwrap_or_else(|e| e.into_inner()).retain(|k, _| !k.starts_with(&prefix));
-            self.cluster.fks.lock().unwrap_or_else(|e| e.into_inner()).retain(|f| !f.child.starts_with(&prefix) && !f.parent.starts_with(&prefix));
+            self.cluster.fks_mut().retain(|f| !f.child.starts_with(&prefix) && !f.parent.starts_with(&prefix));
             // (and its stored functions)
             self.cluster.funcs.lock().unwrap_or_else(|e| e.into_inner()).retain(|k, _| !k.starts_with(&prefix));
             self.cluster.funcs_on_shards.lock().unwrap_or_else(|e| e.into_inner()).retain(|k| !k.starts_with(&prefix));

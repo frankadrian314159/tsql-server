@@ -193,8 +193,7 @@ fn describe(db: &str, t: &Table) -> TableInfo {
         }
     }
     let foreign_keys = t
-        .fks
-        .iter()
+        .catalog_fks()
         .map(|f| ForeignKeyInfo {
             name: f.name.clone(),
             columns: f.cols.iter().map(|&c| col_name(c)).collect(),

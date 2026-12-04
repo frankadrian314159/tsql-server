@@ -117,6 +117,21 @@ fn op1(a: u8) -> Option<&'static str> {
     })
 }
 
+/// SQL Server allows space (and comments) inside `<=`, `>=` and `<>`: when `next` is the second half of one that the
+/// last token started, the two are made one.
+fn joined_comparison(toks: &mut [Token], next: &Tok, end: usize) -> bool {
+    let (Tok::Op(next), Some(last)) = (next, toks.last_mut()) else { return false };
+    let joined = match (&last.tok, *next) {
+        (Tok::Op("<"), "=") => "<=",
+        (Tok::Op(">"), "=") => ">=",
+        (Tok::Op("<"), ">") => "<>",
+        _ => return false,
+    };
+    last.tok = Tok::Op(joined);
+    last.end = end;
+    true
+}
+
 /// Split T-SQL text into tokens. Works on the bytes of the text: every character that has a meaning to the lexer is
 /// ASCII, so only identifiers and whitespace need to look at multi-byte characters.
 pub fn tokenize(sql: &str) -> Result<Vec<Token>> {
@@ -130,6 +145,9 @@ pub fn tokenize(sql: &str) -> Result<Vec<Token>> {
             Tok::Id(x) => x.to_uppercase(),
             _ => String::new(),
         };
+        if joined_comparison(toks, &tok, e) {
+            return;
+        }
         toks.push(Token { tok, pos: s, end: e, up, unicode: false });
     };
     while i < n {
@@ -437,6 +455,9 @@ mod tests {
             }
             let push = |toks: &mut Vec<Token>, tok: Tok, s: usize, e: usize| {
                 let up = if let Tok::Id(ref x) = tok { x.to_uppercase() } else { String::new() };
+                if joined_comparison(toks, &tok, e) {
+                    return;
+                }
                 toks.push(Token { tok, pos: s, end: e, up, unicode: false });
             };
             if c == '\'' || ((c == 'N' || c == 'n') && i + 1 < n && ch[i + 1].1 == '\'') {

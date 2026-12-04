@@ -242,10 +242,33 @@ pub struct ForeignKey {
     pub columns: Vec<(u32, u32)>,
     /// the id of the referenced table
     pub ref_table: u32,
-    pub cascade_delete: bool,
+    /// `ON DELETE` and `ON UPDATE`, as `sys.foreign_keys` numbers them (see [`action_name`])
+    pub on_delete: u8,
+    pub on_update: u8,
+    /// `NOCHECK CONSTRAINT`: the key is there and not enforced
+    pub disabled: bool,
     /// status bits that are set and not understood
     pub unknown_flags: u32,
 }
+
+/// The words of a referential action: 0 no action, 1 cascade, 2 set null, 3 set default.
+pub fn action_name(action: u8) -> &'static str {
+    match action {
+        1 => "CASCADE",
+        2 => "SET NULL",
+        3 => "SET DEFAULT",
+        _ => "NO ACTION",
+    }
+}
+
+// The bits of the status of a constraint (`sysschobjs.status`). The others that are known say nothing that a restore keeps:
+// 0x4 the name was made by the system, 0x400 the constraint is not trusted (its rows were not all checked).
+pub(crate) const CONSTRAINT_SYSTEM_NAMED: u32 = 0x4;
+pub(crate) const CONSTRAINT_DISABLED: u32 = 0x100;
+pub(crate) const CONSTRAINT_NOT_TRUSTED: u32 = 0x400;
+/// two bits each for the actions of a foreign key
+pub(crate) const FK_ON_UPDATE_SHIFT: u32 = 12;
+pub(crate) const FK_ON_DELETE_SHIFT: u32 = 14;
 
 /// A DEFAULT or CHECK constraint.
 #[derive(Debug, Clone)]
@@ -255,6 +278,8 @@ pub struct Constraint {
     pub column: u32,
     /// the expression as written, including its outer parentheses
     pub definition: String,
+    /// a CHECK constraint that is not enforced (`NOCHECK CONSTRAINT`)
+    pub disabled: bool,
 }
 
 /// Where a column is in a record.
@@ -954,18 +979,20 @@ impl<R: Read + Seek> Backup<R> {
                         name: name.clone(),
                         columns: child.iter().zip(&parent).map(|(c, p)| (c.1, p.1)).collect(),
                         ref_table,
-                        cascade_delete: status & 0x4000 != 0,
-                        unknown_flags: status & !0x4000,
+                        on_delete: (status >> FK_ON_DELETE_SHIFT & 3) as u8,
+                        on_update: (status >> FK_ON_UPDATE_SHIFT & 3) as u8,
+                        disabled: status & CONSTRAINT_DISABLED != 0,
+                        unknown_flags: status & !(3 << FK_ON_DELETE_SHIFT | 3 << FK_ON_UPDATE_SHIFT | CONSTRAINT_DISABLED | CONSTRAINT_NOT_TRUSTED | CONSTRAINT_SYSTEM_NAMED),
                     });
                 }
                 b"D " => {
                     if let Some(d) = definition(*id) {
-                        tables[ti].defaults.push(Constraint { name: name.clone(), column: *col, definition: d });
+                        tables[ti].defaults.push(Constraint { name: name.clone(), column: *col, definition: d, disabled: false });
                     }
                 }
                 _ => {
                     if let Some(d) = definition(*id) {
-                        tables[ti].checks.push(Constraint { name: name.clone(), column: *col, definition: d });
+                        tables[ti].checks.push(Constraint { name: name.clone(), column: *col, definition: d, disabled: status & CONSTRAINT_DISABLED != 0 });
                     }
                 }
             }
@@ -1017,16 +1044,18 @@ impl<R: Read + Seek> Backup<R> {
                 out.extend_from_slice(link(20, n)?);
             }
             3 => out.extend_from_slice(rec.get(14..).ok_or_else(cut)?),
+            // an internal node: room for links, number of links (2 bytes; the 2 after it are the level) and 16-byte links
             2 => {
-                let n = (u32_at(rec, 16).ok_or_else(cut)? as usize).min(len.saturating_sub(20) / 16);
+                let n = (u16_at(rec, 16).ok_or_else(cut)? as usize).min(len.saturating_sub(20) / 16);
                 for k in 0..n {
                     let l = link(20 + 16 * k, 16)?;
                     self.lob_node(u16_at(l, 12).unwrap_or(0), u32_at(l, 8).unwrap_or(0), u16_at(l, 14).unwrap_or(0) as usize, depth + 1, out)?;
                 }
             }
-            // a root: 24 bytes of header (type, room for links, number of links) and then 12-byte links like those of a type 4 pointer
+            // a root: 24 bytes of header (type, room for links, number of links, level) and then 12-byte links like those of a
+            // type 4 pointer. The room beyond the number of links holds whatever was there before
             5 => {
-                let n = (u32_at(rec, 16).ok_or_else(cut)? as usize).min(len.saturating_sub(24) / 12);
+                let n = (u16_at(rec, 16).ok_or_else(cut)? as usize).min(len.saturating_sub(24) / 12);
                 for k in 0..n {
                     let l = link(24 + 12 * k, 12)?;
                     self.lob_node(u16_at(l, 8).unwrap_or(0), u32_at(l, 4).unwrap_or(0), u16_at(l, 10).unwrap_or(0) as usize, depth + 1, out)?;
@@ -1553,6 +1582,34 @@ mod tests {
         assert!(e.example.starts_with("16-byte pointer 0x0000D1") && e.example.ends_with("page 1:20 slot 2"), "{}", e.example);
         assert_eq!(b.lob(&pointer16(1, 99, 0)).unwrap_err().cause, "a page of a large value is not in the backup");
         assert_eq!(b.lob(&pointer_with_links(8, 0, &[(1, 20, 0)])).unwrap_err().cause, "a pointer of type 8 and 24 bytes is not read");
+    }
+
+    /// The root and internal nodes of a large value hold the number of their links and, after it, their level in the tree;
+    /// the room for further links is not cleared.
+    #[test]
+    fn only_the_links_in_use_are_followed_whatever_the_level() {
+        let head = |room: u16, used: u16, level: u16| [room, used, level].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
+        let link = |page: u32| [&page.to_le_bytes()[..], &1u16.to_le_bytes(), &0u16.to_le_bytes()].concat();
+        // a root of level 1 with one link in use and a leftover one
+        let mut root = head(5, 1, 1);
+        root.extend_from_slice(&[0; 4]);
+        for page in [31u32, 99] {
+            root.extend_from_slice(&[0; 4]); // size
+            root.extend(link(page));
+        }
+        // an internal node of level 1 with two links in use and a leftover one
+        let mut node = head(501, 2, 1);
+        for page in [32u32, 33, 99] {
+            node.extend_from_slice(&[0; 8]); // offset
+            node.extend(link(page));
+        }
+        let mut b = memory(vec![
+            ((1, 30), page_of(3, &[text_record(5, &root)])),
+            ((1, 31), page_of(4, &[text_record(2, &node)])),
+            ((1, 32), page_of(3, &[text_record(3, b"one ")])),
+            ((1, 33), page_of(3, &[text_record(3, b"two")])),
+        ]);
+        assert_eq!(b.lob(&pointer16(1, 30, 0)).unwrap(), b"one two");
     }
 
     /// A row with one variable-length column.

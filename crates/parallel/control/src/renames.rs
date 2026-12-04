@@ -120,7 +120,7 @@ impl ClusterSession {
                 tables.insert(new_id.clone(), e);
             }
         }
-        for f in self.cluster.fks.lock().unwrap_or_else(|e| e.into_inner()).iter_mut() {
+        for f in self.cluster.fks_mut().iter_mut() {
             if f.child == old_id {
                 f.child = new_id.clone();
             }

@@ -10,7 +10,7 @@
 //! **What is not written**: the pages of nonclustered indexes and the B-tree levels above the leaves of a clustered one (this
 //! server rebuilds indexes from the rows), the log, and statistics. A real SQL Server would find the allocation structures
 //! incomplete: the file is meant to be read back by this server (`RESTORE`) and by tools that read the pages.
-use crate::sqlbak::{fixed_size, ColMeta, FtCatalogMeta, IndexMeta, ModuleMeta, TableMeta, PAGE};
+use crate::sqlbak::{fixed_size, ColMeta, FtCatalogMeta, IndexMeta, ModuleMeta, TableMeta, CONSTRAINT_DISABLED, CONSTRAINT_NOT_TRUSTED, FK_ON_DELETE_SHIFT, FK_ON_UPDATE_SHIFT, PAGE};
 use crate::types::{DtKind, Value};
 use chrono::{NaiveDate, NaiveDateTime, NaiveTime, Timelike};
 use std::fs::File;
@@ -1047,12 +1047,15 @@ pub fn write_pages(img: &Image, src: &mut dyn RowSource, p: &mut Pager) -> Res<S
         }
         for c in &t.checks {
             let id = take_id();
-            sys.schobj(id, &c.name, schema_id(&t.schema), b"C ", obj, c.column, 0);
+            let status = if c.disabled { CONSTRAINT_DISABLED | CONSTRAINT_NOT_TRUSTED } else { 0 };
+            sys.schobj(id, &c.name, schema_id(&t.schema), b"C ", obj, c.column, status);
             sys.text_value(1, id, 0, &c.definition);
         }
         for f in &t.foreign_keys {
             let id = take_id();
-            sys.schobj(id, &f.name, schema_id(&t.schema), b"F ", obj, 0, if f.cascade_delete { 0x4000 } else { 0 });
+            let disabled = if f.disabled { CONSTRAINT_DISABLED | CONSTRAINT_NOT_TRUSTED } else { 0 };
+            let status = u32::from(f.on_delete) << FK_ON_DELETE_SHIFT | u32::from(f.on_update) << FK_ON_UPDATE_SHIFT | disabled;
+            sys.schobj(id, &f.name, schema_id(&t.schema), b"F ", obj, 0, status);
             sys.single_ref(27, id, 0, f.ref_table, 0);
             for (n, (local, remote)) in f.columns.iter().enumerate() {
                 sys.single_ref(28, id, n as u32 + 1, 0, *local);

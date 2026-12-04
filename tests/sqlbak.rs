@@ -161,8 +161,8 @@ fn indexes_keys_and_constraints_are_read() {
     let sop = table(&ts, "Sales", "SpecialOfferProduct");
     assert_eq!(fk.ref_table, sop.id);
     assert_eq!(fk.columns, vec![(6, 1), (5, 2)], "(SpecialOfferID, ProductID) of the detail against those of the special offer");
-    assert!(!fk.cascade_delete);
-    assert!(d.foreign_keys.iter().any(|f| f.name == "FK_SalesOrderDetail_SalesOrderHeader_SalesOrderID" && f.cascade_delete));
+    assert_eq!((fk.on_delete, fk.on_update, fk.disabled, fk.unknown_flags), (0, 0, false, 0));
+    assert!(d.foreign_keys.iter().any(|f| f.name == "FK_SalesOrderDetail_SalesOrderHeader_SalesOrderID" && f.on_delete == 1));
     // definitions
     assert!(d.defaults.iter().any(|c| c.name == "DF_SalesOrderDetail_ModifiedDate" && c.column == 11 && c.definition == "(getdate())"));
     assert!(d.checks.iter().any(|c| c.name == "CK_SalesOrderDetail_OrderQty" && c.definition == "([OrderQty]>(0))"));

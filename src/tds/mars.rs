@@ -60,6 +60,11 @@ fn frame(buf: &mut Vec<u8>, flags: u8, sid: u16, seq: u32, wnd: u32, payload: &[
     buf.extend_from_slice(payload);
 }
 
+/// The length of the SMP frame that starts `p`.
+fn frame_len(p: &[u8]) -> usize {
+    u32::from_le_bytes([p[4], p[5], p[6], p[7]]) as usize
+}
+
 impl Transport {
     /// Switch to SMP framing (right after the login reply has been sent).
     pub(super) fn enable_mars(&mut self) {
@@ -109,8 +114,7 @@ impl Transport {
         if out.is_empty() {
             return Ok(());
         }
-        self.stream.write_all(&out)?;
-        self.stream.flush()
+        self.write_units(&out, frame_len)
     }
 
     /// A request that is complete and waiting, if there is one.
@@ -223,8 +227,7 @@ impl Transport {
             mux.ready.retain(|r| r.0 != sid);
         }
         if !out.is_empty() {
-            self.stream.write_all(&out)?;
-            self.stream.flush()?;
+            self.write_units(&out, frame_len)?;
         }
         // a window may have opened
         self.mars_pump()

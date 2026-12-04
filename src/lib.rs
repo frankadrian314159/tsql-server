@@ -120,6 +120,21 @@ impl Drop for Shared {
     }
 }
 
+/// A foreign key that something other than this server enforces, for [`Server::list_foreign_keys`].
+#[derive(Debug, Clone)]
+pub struct ListedForeignKey {
+    pub database: String,
+    pub schema: String,
+    pub table: String,
+    pub name: String,
+    pub columns: Vec<String>,
+    pub ref_schema: String,
+    pub ref_table: String,
+    pub ref_columns: Vec<String>,
+    /// `NO ACTION`, `CASCADE` or `SET NULL`
+    pub on_delete: String,
+}
+
 /// A server instance holding all databases. Cheap to clone (shared state).
 #[derive(Clone)]
 pub struct Server {
@@ -441,6 +456,26 @@ impl Server {
     }
 
     /// Open a trusted session as the built-in `sa` (sysadmin) login.
+    /// Have the catalog views show these foreign keys, in place of those listed before. Nothing here enforces them: a
+    /// cluster's control node, which does, keeps its tables' definitions in a server of this kind.
+    pub fn list_foreign_keys(&self, keys: &[ListedForeignKey]) {
+        let mut g = self.shared.state.write().unwrap_or_else(|e| e.into_inner());
+        for db in g.databases.values_mut() {
+            for o in db.objects.values_mut() {
+                if let catalog::Object::Table(t) = o {
+                    t.listed_fks.clear();
+                }
+            }
+        }
+        for k in keys {
+            let Some(db) = g.databases.get_mut(&k.database.to_lowercase()) else { continue };
+            let Some(catalog::Object::Table(t)) = db.objects.get_mut(&engine::obj_key(&k.schema, &k.table)) else { continue };
+            let Some(cols) = k.columns.iter().map(|c| t.col_index(c)).collect::<Option<Vec<usize>>>() else { continue };
+            let def = catalog::FkDef { name: k.name.clone(), cols, ref_db: t.db.clone(), ref_key: engine::obj_key(&k.ref_schema, &k.ref_table), ref_cols: k.ref_columns.clone(), on_delete: k.on_delete.clone(), on_update: "NO ACTION".to_string(), enabled: true };
+            t.listed_fks.push(def);
+        }
+    }
+
     pub fn connect(&self) -> Connection {
         let mut c = self.session_for("sa");
         c.interceptor = self.new_interceptor();

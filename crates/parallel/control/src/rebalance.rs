@@ -136,6 +136,7 @@ impl Cluster {
             lock_timeout_ms: AtomicU64::new(5000),
             views: Mutex::new(views.into_iter().collect()),
             fks: Mutex::new(fks),
+            fks_listed: Default::default(),
             proc_routes: Mutex::new(routes.into_iter().collect()),
             pending,
             preparing,

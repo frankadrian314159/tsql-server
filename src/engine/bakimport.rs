@@ -5,7 +5,7 @@
 //! (`BACKUP DATABASE`). The restore then runs on that file as for any backup of this server, so everything that restore
 //! does (permissions, `REPLACE`, `NORECOVERY`, durability, undo on failure) applies unchanged and nothing needs to be built
 //! twice.
-use crate::sqlbak::{Backup, ColMeta, ModuleMeta, TableMeta};
+use crate::sqlbak::{action_name, Backup, ColMeta, ModuleMeta, TableMeta};
 use std::collections::HashMap;
 use crate::types::{DataType, DtKind, Value};
 use crate::{mssqlbak, Server};
@@ -438,6 +438,12 @@ fn attempt(conn: &mut crate::Connection, sql: &str, what: String, problems: &mut
     }
 }
 
+/// Turn a constraint that the source database had disabled off again.
+fn disable(conn: &mut crate::Connection, t: &TableMeta, name: &str, problems: &mut Vec<String>) {
+    let sql = format!("ALTER TABLE {} NOCHECK CONSTRAINT {}", qname(t), quote(name));
+    attempt(conn, &sql, format!("the disabled state of constraint {} on {}.{}", name, t.schema, t.name), problems);
+}
+
 /// The full-text catalogs of the backup, created; the result maps the id of each catalog that was created to its name.
 fn create_fulltext_catalogs<R: std::io::Read + std::io::Seek>(conn: &mut crate::Connection, bak: &mut Backup<R>, report: &mut Report) -> HashMap<u32, String> {
     let mut out = HashMap::new();
@@ -565,6 +571,9 @@ fn create_keys(conn: &mut crate::Connection, tables: &[TableMeta], computed: &st
             let sql = format!("ALTER TABLE {} ADD CONSTRAINT {} CHECK {}", qname(t), quote(&c.name), c.definition);
             if attempt(conn, &sql, format!("check {} on {}", c.name, tn), &mut report.problems) {
                 report.checks += 1;
+                if c.disabled {
+                    disable(conn, t, &c.name, &mut report.problems);
+                }
             }
         }
     }
@@ -584,17 +593,22 @@ fn create_keys(conn: &mut crate::Connection, tables: &[TableMeta], computed: &st
             if fk.unknown_flags != 0 {
                 report.problems.push(format!("foreign key {} on {} has options (status {:#x}) that are not understood and were left out", fk.name, tn, fk.unknown_flags));
             }
+            let action = |on: &str, a: u8| if a == 0 { String::new() } else { format!(" ON {} {}", on, action_name(a)) };
             let sql = format!(
-                "ALTER TABLE {} ADD CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {} ({}){}",
+                "ALTER TABLE {} ADD CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {} ({}){}{}",
                 qname(t),
                 quote(&fk.name),
                 cc.join(", "),
                 qname(parent),
                 pc.join(", "),
-                if fk.cascade_delete { " ON DELETE CASCADE" } else { "" }
+                action("DELETE", fk.on_delete),
+                action("UPDATE", fk.on_update)
             );
             if attempt(conn, &sql, format!("foreign key {} on {}", fk.name, tn), &mut report.problems) {
                 report.foreign_keys += 1;
+                if fk.disabled {
+                    disable(conn, t, &fk.name, &mut report.problems);
+                }
             }
         }
     }

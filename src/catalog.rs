@@ -322,6 +322,10 @@ pub struct Table {
     /// the next `$graph_id` of a graph table (a counter of its own, so that a table's `IDENTITY` column is not disturbed by it)
     #[serde(default, deserialize_with = "read_unless_v5", skip_serializing_if = "legacy_v5_write")]
     pub graph_next: SharedCounter,
+    /// Foreign keys that something else enforces (the control node of a cluster, see `Server::list_foreign_keys`): the
+    /// catalog views show them and nothing here checks them. Never stored.
+    #[serde(skip)]
+    pub listed_fks: Vec<FkDef>,
 }
 
 fn legacy_v5_write<T>(_: &T) -> bool {
@@ -401,7 +405,12 @@ impl Table {
             edge_constraints: vec![],
             graph_next: SharedCounter::default(),
             memory_optimized: false,
+            listed_fks: vec![],
         }
+    }
+    /// The foreign keys as the catalog views show them.
+    pub fn catalog_fks(&self) -> impl Iterator<Item = &FkDef> {
+        self.fks.iter().chain(self.listed_fks.iter())
     }
     pub fn col_index(&self, name: &str) -> Option<usize> {
         self.columns.iter().position(|c| c.name.eq_ignore_ascii_case(name))

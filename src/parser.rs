@@ -577,6 +577,17 @@ impl Parser {
                         self.expect_op(")")?;
                         return Ok(Expr::InQuery(Box::new(left), Box::new(q), neg));
                     }
+                    // a query made of parenthesised queries: ((SELECT ...) EXCEPT (SELECT ...)). Without a set operator
+                    // the parentheses are a list of values, so what was read is read again as one
+                    if self.is_op("(") && self.at_parenthesised_query() {
+                        let start = self.i;
+                        if let Ok(q) = self.query() {
+                            if matches!(q.body, QueryBody::SetOp { .. }) && self.accept_op(")") {
+                                return Ok(Expr::InQuery(Box::new(left), Box::new(q), neg));
+                            }
+                        }
+                        self.i = start;
+                    }
                     let mut items = vec![self.expr()?];
                     while self.accept_op(",") {
                         items.push(self.expr()?);
@@ -838,10 +849,15 @@ impl Parser {
                     self.i += 1;
                     return Ok(Expr::Func(Box::new(FuncCall { name: u.to_string(), schema: None, parts: vec![], args: vec![], distinct: false, star: false, over: None, within: None })));
                 }
-                if reserved().contains(u) && !RESERVED_OK_AS_FUNC.contains(&u) {
+                if reserved().contains(u) && u != "OUTPUT" && !RESERVED_OK_AS_FUNC.contains(&u) {
                     return Err(self.err());
                 }
                 self.name_or_call()
+            }
+            // `.table.column`, with the schema left out
+            Tok::Op(".") if matches!(self.peek(1).tok, Tok::Id(_) | Tok::QId(_)) => {
+                self.i += 1;
+                self.primary()
             }
             _ => Err(self.err()),
         }
@@ -1859,17 +1875,32 @@ impl Parser {
         Ok(TableRef::Func { name: vec!["XML_NODES".into()], args, alias, cols, with: None })
     }
 
+    /// Whether one or more `(` and then a query start here.
+    fn at_parenthesised_query(&self) -> bool {
+        let mut depth = 0;
+        while self.peek_is_op(depth, "(") {
+            depth += 1;
+        }
+        depth > 0 && self.peek_kw(depth, &["SELECT", "WITH"])
+    }
+
     fn table_primary(&mut self) -> R<TableRef> {
         let mut node;
         if self.is_op("(") {
             self.i += 1;
             // a derived table may start with parenthesised queries: ((SELECT ...) EXCEPT (SELECT ...)) AS x
-            let mut depth = 0;
-            while self.peek_is_op(depth, "(") {
-                depth += 1;
+            // or they may be a bracketed join whose first table is a derived one: ((SELECT ...) AS a JOIN b ON ...)
+            let mut query = None;
+            if self.is_kw_any(&["SELECT", "WITH"]) {
+                query = Some(self.query()?);
+            } else if self.at_parenthesised_query() {
+                let start = self.i;
+                match self.query() {
+                    Ok(q) if self.is_op(")") => query = Some(q),
+                    _ => self.i = start,
+                }
             }
-            if self.is_kw_any(&["SELECT", "WITH"]) || (depth > 0 && self.peek_kw(depth, &["SELECT", "WITH"])) {
-                let q = self.query()?;
+            if let Some(q) = query {
                 self.expect_op(")")?;
                 let (alias, cols) = self.opt_alias()?;
                 node = TableRef::Derived { query: Box::new(q), alias, cols };
@@ -1892,6 +1923,10 @@ impl Parser {
                 node = TableRef::TableVar { name: v.to_lowercase(), alias };
             }
         } else {
+            // `::fn_name()`, the old way to name a system table function
+            if self.is_op(":") && self.peek_is_op(1, ":") {
+                self.i += 2;
+            }
             let name = self.name_parts()?;
             if name.len() >= 2 && name.last().unwrap().eq_ignore_ascii_case("nodes") && self.is_op("(") {
                 // col.nodes('path'), alias.col.nodes('path')
@@ -2158,7 +2193,7 @@ impl Parser {
                     }
                     "RETURN" => {
                         self.i += 1;
-                        if self.at_eos() || (self.is_stmt_start() && !self.is_kw("USER")) {
+                        if self.at_eos() || self.at_label() || (self.is_stmt_start() && !self.is_kw("USER")) {
                             Ok(Stmt::Return(None))
                         } else {
                             Ok(Stmt::Return(Some(self.expr()?)))
@@ -2264,6 +2299,7 @@ impl Parser {
                         Ok(Stmt::Security(Box::new(SecStmt::ExecuteAs { login, name })))
                     }
                     "EXEC" | "EXECUTE" => self.st_exec(),
+                    "CREATE" | "ALTER" | "DROP" if self.peek_kw(1, &["ASSEMBLY"]) => self.st_assembly(),
                     "DROP" => self.st_drop(),
                     "CREATE" => {
                         let start = t.pos;
@@ -2683,7 +2719,15 @@ impl Parser {
         Ok(Stmt::Noop)
     }
 
+    /// Whether a label (`name:`) starts here, as opposed to a name followed by `::`.
+    fn at_label(&self) -> bool {
+        matches!(self.tok().tok, Tok::Id(_) | Tok::QId(_)) && self.peek_is_op(1, ":") && !self.peek_is_op(2, ":")
+    }
+
     fn tran_name(&mut self) -> Option<String> {
+        if self.at_label() {
+            return None;
+        }
         match self.tok().tok.clone() {
             Tok::Id(s) if !self.is_stmt_start() => {
                 self.i += 1;
@@ -3316,24 +3360,98 @@ impl Parser {
     }
 
     /// `ENABLE | DISABLE TRIGGER name [, ...] | ALL ON DATABASE | ALL SERVER | table`
+    /// `ALL`, or the names of triggers: the names, and whether it was `ALL`.
+    fn trigger_names(&mut self) -> R<(Vec<Vec<String>>, bool)> {
+        if self.accept_kw("ALL") {
+            return Ok((vec![], true));
+        }
+        let mut names = vec![self.name_parts()?];
+        while self.accept_op(",") {
+            names.push(self.name_parts()?);
+        }
+        Ok((names, false))
+    }
+
     fn st_enable_trigger(&mut self, enable: bool) -> R<Stmt> {
         self.i += 1;
         self.expect_kw("TRIGGER")?;
-        let (mut names, mut all) = (vec![], false);
-        if self.accept_kw("ALL") {
-            all = true;
-        } else {
-            names.push(self.name_parts()?);
-            while self.accept_op(",") {
-                names.push(self.name_parts()?);
-            }
-        }
+        let (names, all) = self.trigger_names()?;
         self.expect_kw("ON")?;
         let scope = match self.trigger_scope_kw() {
             Some(s) => s,
             None => TriggerScope::Table(self.name_parts()?),
         };
         Ok(Stmt::TriggerAdmin(Box::new(TriggerAdmin { names, all, scope, act: TriggerAct::Enable(enable) })))
+    }
+
+    /// `CREATE`, `ALTER` and `DROP ASSEMBLY`: there is no CLR here, so the statement does nothing but say so (as a message,
+    /// like `PRINT`), and a script or procedure that loads assemblies can still be run and restored.
+    fn st_assembly(&mut self) -> R<Stmt> {
+        let verb = self.advance_up();
+        self.i += 1; // ASSEMBLY
+        if verb == "DROP" && self.accept_kw("IF") {
+            self.expect_kw("EXISTS")?;
+        }
+        let mut names = vec![self.ident()?];
+        if verb == "DROP" {
+            while self.accept_op(",") {
+                names.push(self.ident()?);
+            }
+            if self.accept_kw("WITH") {
+                self.expect_kw("NO")?;
+                self.expect_kw("DEPENDENTS")?;
+            }
+        } else {
+            if self.accept_kw("AUTHORIZATION") {
+                self.ident()?;
+            }
+            if verb == "CREATE" && !self.is_kw("FROM") {
+                return Err(self.err());
+            }
+            if self.accept_kw("FROM") {
+                self.assembly_sources()?;
+            }
+            if self.accept_kw("WITH") {
+                loop {
+                    if self.accept_kw("UNCHECKED") {
+                        self.expect_kw("DATA")?;
+                    } else {
+                        self.ident()?; // PERMISSION_SET, VISIBILITY
+                        self.expect_op("=")?;
+                        self.ident()?;
+                    }
+                    if !self.accept_op(",") {
+                        break;
+                    }
+                }
+            }
+            if verb == "ALTER" && self.is_kw("DROP") && self.peek_kw(1, &["FILE"]) {
+                self.i += 2;
+                if !self.accept_kw("ALL") {
+                    self.assembly_sources()?;
+                }
+            }
+            if verb == "ALTER" && self.is_kw("ADD") && self.peek_kw(1, &["FILE"]) {
+                self.i += 2;
+                self.expect_kw("FROM")?;
+                self.assembly_sources()?;
+            }
+        }
+        let message = format!("Warning: {} ASSEMBLY {} was ignored: CLR assemblies are not supported.", verb, names.join(", "));
+        Ok(Stmt::Print(Expr::Lit(Value::Str(message))))
+    }
+
+    /// The files or bytes of an assembly: `expression [AS name] [, ...]`.
+    fn assembly_sources(&mut self) -> R<()> {
+        loop {
+            self.expr()?;
+            if self.accept_kw("AS") {
+                self.expr()?;
+            }
+            if !self.accept_op(",") {
+                return Ok(());
+            }
+        }
     }
 
     fn st_drop(&mut self) -> R<Stmt> {
@@ -4835,7 +4953,15 @@ impl Parser {
             self.expect_op(")")?;
             return Ok(Stmt::AlterTable { name, action: AlterAction::SetVersioning(v) });
         }
+        if self.is_kw_any(&["ENABLE", "DISABLE"]) && self.peek_kw(1, &["TRIGGER"]) {
+            let enable = self.advance_up() == "ENABLE";
+            self.i += 1;
+            let (names, all) = self.trigger_names()?;
+            return Ok(Stmt::TriggerAdmin(Box::new(TriggerAdmin { names, all, scope: TriggerScope::Table(name), act: TriggerAct::Enable(enable) })));
+        }
         if self.is_kw_any(&["ENABLE", "DISABLE", "REBUILD", "SWITCH", "SET"]) {
+            // (past the first word, which may itself start a statement)
+            self.i += 1;
             while !self.at_eos() && !self.is_stmt_start() {
                 self.i += 1;
             }

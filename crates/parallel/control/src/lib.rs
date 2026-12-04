@@ -217,6 +217,8 @@ pub struct Cluster {
     proc_routes: Mutex<HashMap<String, procs::ProcRoute>>,
     /// the foreign keys, which the shards do not enforce (see `fk.rs`)
     fks: Mutex<Vec<FkDef>>,
+    /// whether the mirror's catalog views have the foreign keys as they are (see `fk.rs`)
+    fks_listed: std::sync::atomic::AtomicBool,
     /// transactions whose commit was decided but not yet confirmed by every shard: (transaction id, shards still to finish)
     pending: Arc<Mutex<Vec<(u64, Vec<usize>)>>>,
     /// transactions of this control node that are being prepared right now (not yet decided)
@@ -318,6 +320,7 @@ impl Cluster {
             views: Mutex::new(HashMap::new()),
             proc_routes: Mutex::new(HashMap::new()),
             fks: Mutex::new(vec![]),
+            fks_listed: Default::default(),
             pending,
             preparing,
             next_gid: AtomicU64::new(fresh_session_base()),
@@ -1252,6 +1255,8 @@ impl ClusterSession {
 
     async fn exec_stmt(&mut self, st: &Stmt, events: &mut Vec<Event>) -> Result<(), SqlError> {
         tsql_server::span!("ctl_exec_stmt");
+        // (a statement may read the catalog views, which the mirror answers)
+        self.cluster.list_fks_for_catalog();
         // (the tables the statement names are in the database the session is in: see `dbname.rs`)
         let qualified = self.qualify(st);
         let qualified = self.qualify_functions(&qualified);
@@ -1584,7 +1589,7 @@ impl ClusterSession {
                 drop(t);
                 {
                     let ids: Vec<String> = names.iter().map(|n| table_id(n)).collect();
-                    self.cluster.fks.lock().unwrap_or_else(|e| e.into_inner()).retain(|f| !ids.contains(&f.child) && !ids.contains(&f.parent));
+                    self.cluster.fks_mut().retain(|f| !ids.contains(&f.child) && !ids.contains(&f.parent));
                 }
                 {
                     let ids: Vec<String> = names.iter().map(|n| table_id(n)).collect();
@@ -1807,7 +1812,7 @@ impl ClusterSession {
         }
         let id = table_id(name);
         self.cluster.tables.lock().unwrap_or_else(|e| e.into_inner()).insert(id.clone(), DistTable { id, name: name.clone(), cols, dist, version: 0, loaded: None, rows: None, identity: identity.map(|(col, next, inc)| Identity { col, next, inc }), indexes: vec![], graph: graph_meta, edge_cons, weak_uniques: vec![] });
-        self.cluster.fks.lock().unwrap_or_else(|e| e.into_inner()).extend(fks);
+        self.cluster.fks_mut().extend(fks);
         self.log_schema(st);
         self.refresh_weak_uniques(name);
         Ok(())
@@ -2039,7 +2044,7 @@ impl ClusterSession {
                         for fk in &new_fks {
                             self.fk_validate_existing(fk).await?;
                         }
-                        self.cluster.fks.lock().unwrap_or_else(|e| e.into_inner()).extend(new_fks);
+                        self.cluster.fks_mut().extend(new_fks);
                         self.cluster.save_state();
                         return Ok(());
                     }
@@ -2049,7 +2054,7 @@ impl ClusterSession {
                     dropped_fks = names.iter().filter(|n| known.iter().any(|k| k.eq_ignore_ascii_case(n))).cloned().collect();
                     names.retain(|n| !dropped_fks.iter().any(|d| d.eq_ignore_ascii_case(n)));
                     if names.is_empty() {
-                        self.cluster.fks.lock().unwrap_or_else(|e| e.into_inner()).retain(|f| !(f.child == t.id && dropped_fks.iter().any(|d| d.eq_ignore_ascii_case(&f.name))));
+                        self.cluster.fks_mut().retain(|f| !(f.child == t.id && dropped_fks.iter().any(|d| d.eq_ignore_ascii_case(&f.name))));
                         self.cluster.save_state();
                         return Ok(());
                     }
@@ -2062,8 +2067,8 @@ impl ClusterSession {
         }
         let st = &st_owned;
         self.broadcast(st).await?;
-        self.cluster.fks.lock().unwrap_or_else(|e| e.into_inner()).extend(new_fks);
-        self.cluster.fks.lock().unwrap_or_else(|e| e.into_inner()).retain(|f| !(f.child == t.id && dropped_fks.iter().any(|d| d.eq_ignore_ascii_case(&f.name))));
+        self.cluster.fks_mut().extend(new_fks);
+        self.cluster.fks_mut().retain(|f| !(f.child == t.id && dropped_fks.iter().any(|d| d.eq_ignore_ascii_case(&f.name))));
         // the edge constraints of an edge table, as they are now
         {
             let mut tables = self.cluster.tables.lock().unwrap_or_else(|e| e.into_inner());

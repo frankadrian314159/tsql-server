@@ -280,7 +280,7 @@ impl ClusterSession {
             // keys between them forgotten so that the order does not matter)
             clashes.sort_by_key(|(_, kind)| kind == "Table");
             let ids: Vec<String> = clashes.iter().filter(|(_, k)| k == "Table").map(|(id, _)| self.qid(&id.split_once('.').map(|(s, n)| vec![s.to_string(), n.to_string()]).unwrap_or_else(|| vec![id.clone()]))).collect();
-            self.cluster.fks.lock().unwrap_or_else(|x| x.into_inner()).retain(|f| !ids.contains(&f.child));
+            self.cluster.fks_mut().retain(|f| !ids.contains(&f.child));
             let tables_from = clashes.iter().position(|(_, k)| k == "Table").unwrap_or(clashes.len());
             clashes[tables_from..].reverse();
             for (id, kind) in &clashes {
@@ -317,7 +317,7 @@ impl ClusterSession {
             Err(e) => {
                 // (the foreign keys between the restored tables go first, so that the tables can be dropped in any order)
                 let ids: Vec<String> = made.iter().filter_map(|m| if let Made::Table(n) = m { Some(self.qid(n)) } else { None }).collect();
-                self.cluster.fks.lock().unwrap_or_else(|x| x.into_inner()).retain(|f| !ids.contains(&f.child));
+                self.cluster.fks_mut().retain(|f| !ids.contains(&f.child));
                 for m in made.iter().rev() {
                     if let Made::DdlTrigger(n) = m {
                         let drop = Stmt::TriggerAdmin(Box::new(TriggerAdmin { names: vec![vec![n.clone()]], all: false, scope: TriggerScope::Database, act: TriggerAct::Drop { if_exists: true } }));
@@ -466,6 +466,15 @@ impl ClusterSession {
         for (_, s) in &scripts {
             for x in &s.foreign_keys {
                 if let Err(e) = self.run_sql(x).await {
+                    // the cluster has no ON UPDATE actions: the key is made without it (the update is then refused while
+                    // rows refer to the key, so nothing is orphaned), rather than left out
+                    if let Some((plain, action)) = x.rsplit_once(" ON UPDATE ") {
+                        if self.run_sql(plain).await.is_ok() {
+                            let name = plain.split_once(" ADD CONSTRAINT ").and_then(|(_, rest)| rest.split_once(" FOREIGN KEY ")).map(|(n, _)| n).unwrap_or("?");
+                            events.push(Event::Message(format!("Warning: foreign key {} was created without ON UPDATE {} ({}).", name, action, e.message)));
+                            continue;
+                        }
+                    }
                     if keep_going {
                         events.push(Event::Message(format!("Not restored: foreign key ({})", e.message)));
                     } else {
