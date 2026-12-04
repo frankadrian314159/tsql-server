@@ -90,7 +90,7 @@ fn xml_columns_are_decoded_and_off_row_values_are_counted() {
     let t = table(&ts, "Sales", "Store");
     let r = b.rows(t).unwrap();
     let ci = t.cols.iter().filter(|c| !c.computed).position(|c| c.name == "Demographics").unwrap();
-    assert_eq!(r.skipped.get("Demographics"), None);
+    assert!(!r.skipped.contains_key("Demographics"));
     let x = text(&r.rows[0][ci]);
     assert!(x.starts_with("<StoreSurvey xmlns=\"http://schemas.microsoft.com/sqlserver/2004/07/adventure-works/StoreSurvey\">"), "{}", x);
     assert!(x.contains("<AnnualSales>800000</AnnualSales>") && x.contains("<BankName>United Security</BankName>") && x.contains("<SquareFeet>21000</SquareFeet>"), "{}", x);
@@ -98,7 +98,7 @@ fn xml_columns_are_decoded_and_off_row_values_are_counted() {
     let t = table(&ts, "Person", "Person");
     let r = b.rows(t).unwrap();
     let ci = t.cols.iter().filter(|c| !c.computed).position(|c| c.name == "Demographics").unwrap();
-    assert_eq!(r.skipped.get("Demographics"), None);
+    assert!(!r.skipped.contains_key("Demographics"));
     let with_dates: Vec<String> = r.rows.iter().map(|row| row[ci].to_string()).filter(|x| x.contains("<BirthDate>")).collect();
     assert!(with_dates.len() > 15000);
     assert!(with_dates.iter().any(|x| x.contains("<DateFirstPurchase>2003-09-01Z</DateFirstPurchase><BirthDate>1961-02-23Z</BirthDate>")));
@@ -109,7 +109,7 @@ fn xml_columns_are_decoded_and_off_row_values_are_counted() {
     let ci = t.cols.iter().filter(|c| !c.computed).position(|c| c.name == "XmlEvent").unwrap();
     assert!(text(&r.rows[0][ci]).starts_with("<EVENT_INSTANCE><EventType>CREATE_TABLE</EventType>"));
     // long XML stored off the row
-    assert_eq!(r.skipped.get("XmlEvent"), None);
+    assert!(!r.skipped.contains_key("XmlEvent"));
     let long = r.rows.iter().map(|row| row[ci].to_string()).max_by_key(|x| x.len()).unwrap();
     assert!(long.len() > 8000 && long.starts_with("<EVENT_INSTANCE>") && long.ends_with("</EVENT_INSTANCE>"));
     // typed XML with comments, processing instructions, declared namespaces, decimal attributes and dates

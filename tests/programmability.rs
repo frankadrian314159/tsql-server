@@ -257,6 +257,10 @@ fn cursors() {
     assert_eq!(rows(&mut c, "DECLARE c2 CURSOR SCROLL FOR SELECT id FROM t ORDER BY id; OPEN c2; FETCH LAST FROM c2; CLOSE c2; DEALLOCATE c2"), vec![vec!["3"]]);
     assert_eq!(rows(&mut c, "DECLARE c3 CURSOR SCROLL FOR SELECT id FROM t ORDER BY id; DECLARE @v INT; OPEN c3; FETCH ABSOLUTE 2 FROM c3 INTO @v; SELECT @v; CLOSE c3; DEALLOCATE c3"), vec![vec!["2"]]);
     assert_eq!(err_no(&mut c, "FETCH NEXT FROM nocursor"), 16916);
+    // a cursor variable takes the same options as a named cursor
+    assert_eq!(rows(&mut c, "DECLARE @c CURSOR, @v INT; SET @c = CURSOR LOCAL FAST_FORWARD FOR SELECT id FROM t ORDER BY id DESC; OPEN @c; FETCH NEXT FROM @c INTO @v; SELECT @v; CLOSE @c; DEALLOCATE @c"), vec![vec!["3"]]);
+    assert_eq!(rows(&mut c, "DECLARE @c CURSOR, @v INT; SET @c = CURSOR LOCAL FOR SELECT id FROM t ORDER BY id FOR READ ONLY; OPEN @c; FETCH NEXT FROM @c INTO @v; SELECT @v; DEALLOCATE @c"), vec![vec!["1"]]);
+    assert_eq!(rows(&mut c, "DECLARE c4 CURSOR LOCAL FOR SELECT id FROM t ORDER BY id FOR READ ONLY; DECLARE @v INT; OPEN c4; FETCH NEXT FROM c4 INTO @v; SELECT @v; DEALLOCATE c4"), vec![vec!["1"]]);
 }
 
 #[test]

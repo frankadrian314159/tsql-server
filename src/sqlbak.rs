@@ -6,14 +6,15 @@
 //! engine of SQL Server lays them out, and then decodes the rows of any user table.
 //!
 //! What is decoded: fixed- and variable-length columns of the common types, NULLs, computed columns (which are not stored),
-//! bit columns, identity properties. Values stored off the row (large objects, row overflow) and the binary form of `xml`
-//! are not read yet: such a value comes back as NULL and is counted in [`Rows::skipped`].
+//! bit columns, identity properties, `xml`, and values stored off the row (large objects, row overflow). A value in a form
+//! that is not read comes back as NULL and is counted, with the reason, in [`Rows::skipped`]. Pages that the allocation maps
+//! (PFS) mark as free are not read: they can hold rows that were deleted.
 use crate::decimal::Dec;
 use crate::mssqlbak::Expanded;
 use crate::mtf;
 use crate::types::{DataType, DtKind, Value};
 use chrono::{Duration, NaiveDate, NaiveDateTime, NaiveTime};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
 
 pub const PAGE: usize = 8192;
@@ -272,8 +273,55 @@ pub struct ColLoc {
 #[derive(Debug, Default)]
 pub struct Rows {
     pub rows: Vec<Vec<Value>>,
-    /// values left NULL because they are stored off the row or in a form that is not decoded, per column name
-    pub skipped: HashMap<String, u64>,
+    /// values left NULL because they could not be read, per column name
+    pub skipped: HashMap<String, Skip>,
+}
+
+/// The values of one column that could not be read.
+#[derive(Debug, Default, Clone)]
+pub struct Skip {
+    pub count: u64,
+    /// by cause: how many values, and an example (the bytes of a pointer and where it led; never the bytes of a value)
+    pub causes: BTreeMap<String, (u64, String)>,
+}
+
+impl Skip {
+    fn add(&mut self, why: Unread) {
+        self.count += 1;
+        let c = self.causes.entry(why.cause).or_insert((0, why.example));
+        c.0 += 1;
+    }
+
+    /// The causes in words, the most frequent first.
+    pub fn describe(&self) -> String {
+        let mut v: Vec<(&String, &(u64, String))> = self.causes.iter().collect();
+        v.sort_by(|a, b| b.1 .0.cmp(&a.1 .0).then(a.0.cmp(b.0)));
+        v.iter().map(|(cause, (n, ex))| if ex.is_empty() { format!("{} x {}", n, cause) } else { format!("{} x {} [for example {}]", n, cause, ex) }).collect::<Vec<_>>().join("; ")
+    }
+}
+
+/// Why a value could not be read.
+#[derive(Debug)]
+struct Unread {
+    cause: String,
+    example: String,
+}
+
+impl Unread {
+    fn new(cause: impl Into<String>) -> Unread {
+        Unread { cause: cause.into(), example: String::new() }
+    }
+}
+
+fn pointer_hex(b: &[u8]) -> String {
+    let mut s = format!("{}-byte pointer 0x", b.len());
+    for x in b.iter().take(36) {
+        s.push_str(&format!("{:02X}", x));
+    }
+    if b.len() > 36 {
+        s.push_str("...");
+    }
+    s
 }
 
 pub struct Backup<R: Read + Seek> {
@@ -284,6 +332,8 @@ pub struct Backup<R: Read + Seek> {
     by_obj: HashMap<(u32, u16), Vec<u32>>,
     /// page -> (previous page, next page), for the pages in `by_obj`
     links: HashMap<u32, (u32, u32)>,
+    /// the ids of the data files that have pages in the backup
+    files: HashSet<u16>,
     pub db_name: String,
     schemas: HashMap<u32, String>,
 }
@@ -292,6 +342,13 @@ fn page_ok(p: &[u8]) -> bool {
     // header version 1, a known page type, a plausible slot count; some runs of pages look like noise
     p.len() >= 96 && p[0] == 1 && matches!(p[1], 1 | 2 | 3 | 4 | 7 | 8 | 9 | 10 | 11 | 13 | 15 | 16 | 17) && u16_at(p, 22).is_some_and(|n| (n as usize) <= MAX_SLOTS)
 }
+
+/// Pages that one PFS page covers: the first is page 1 of the file, then every 8088th page.
+const PFS_SPAN: u32 = 8088;
+const PFS_PAGE: u8 = 11;
+/// Where the bytes of a PFS page start (after the page header and the record header), one per page.
+const PFS_BYTES: usize = 100;
+const PFS_ALLOCATED: u8 = 0x40;
 
 // the object numbers of the system base tables whose records are read
 const SYSALLOCUNITS: u32 = 7;
@@ -346,7 +403,9 @@ impl<R: Read + Seek> Backup<R> {
         for v in by_obj.values_mut() {
             v.sort_unstable();
         }
-        let mut b = Backup { ex, loc, by_obj, links, db_name: String::new(), schemas: HashMap::new() };
+        let files = loc.keys().map(|k| k.0).collect();
+        let mut b = Backup { ex, loc, by_obj, links, files, db_name: String::new(), schemas: HashMap::new() };
+        b.drop_free_pages()?;
         b.read_boot()?;
         b.read_schemas()?;
         Ok(b)
@@ -357,8 +416,40 @@ impl<R: Read + Seek> Backup<R> {
         self.loc.len()
     }
 
+    /// A backup holds whole extents, so it can hold pages that are no longer allocated. Their headers still name the table
+    /// they belonged to and their records are the rows of before, so they are taken out of the pages of the objects. A page
+    /// whose PFS page is not in the backup is kept.
+    fn drop_free_pages(&mut self) -> Res<()> {
+        let mut maps: HashMap<u32, Option<Vec<u8>>> = HashMap::new();
+        let all: Vec<u32> = self.by_obj.values().flatten().copied().collect();
+        let mut free = HashSet::new();
+        for pid in all {
+            let base = pid - pid % PFS_SPAN;
+            if let std::collections::hash_map::Entry::Vacant(slot) = maps.entry(base) {
+                let id = base.max(1);
+                let map = if self.loc.contains_key(&(1, id)) { Some(self.page(id)?).filter(|p| p[1] == PFS_PAGE) } else { None };
+                slot.insert(map);
+            }
+            let byte = maps[&base].as_ref().and_then(|m| m.get(PFS_BYTES + (pid % PFS_SPAN) as usize));
+            if byte.is_some_and(|b| b & PFS_ALLOCATED == 0) {
+                free.insert(pid);
+            }
+        }
+        if !free.is_empty() {
+            for v in self.by_obj.values_mut() {
+                v.retain(|p| !free.contains(p));
+            }
+            self.links.retain(|p, _| !free.contains(p));
+        }
+        Ok(())
+    }
+
     fn page(&mut self, pid: u32) -> Res<Vec<u8>> {
-        let at = *self.loc.get(&(1, pid)).ok_or_else(|| format!("page 1:{} is not in the backup", pid))?;
+        self.file_page(1, pid)
+    }
+
+    fn file_page(&mut self, file: u16, pid: u32) -> Res<Vec<u8>> {
+        let at = *self.loc.get(&(file, pid)).ok_or_else(|| format!("page {}:{} is not in the backup", file, pid))?;
         let mut p = vec![0u8; PAGE];
         self.ex.seek(SeekFrom::Start(at)).map_err(|e| e.to_string())?;
         self.ex.read_exact(&mut p).map_err(|e| e.to_string())?;
@@ -593,11 +684,19 @@ impl<R: Read + Seek> Backup<R> {
                 None => {}
             }
         })?;
+        // a text with a piece that cannot be read is left out as a whole: a part of it must not pass for the whole
+        let mut broken = HashSet::new();
         for (key, n, ptr) in pending {
-            if let Some(b) = self.lob(&ptr) {
-                pieces.entry(key).or_default().insert(n, b);
+            match self.lob(&ptr) {
+                Ok(b) => {
+                    pieces.entry(key).or_default().insert(n, b);
+                }
+                Err(_) => {
+                    broken.insert(key);
+                }
             }
         }
+        pieces.retain(|k, _| !broken.contains(k));
         Ok(pieces)
     }
 
@@ -627,7 +726,7 @@ impl<R: Read + Seek> Backup<R> {
             // the first (lowest) procedure number
             let first = pieces.keys().filter(|k| k.1 == m.id).map(|k| k.2).min();
             if let Some(p) = first.and_then(|sub| pieces.get(&(1, m.id, sub))) {
-                m.definition = Some(cp1252(&p.values().flatten().copied().collect::<Vec<u8>>()));
+                m.definition = Some(sql_text(&p.values().flatten().copied().collect::<Vec<u8>>()));
             }
         }
         found.sort_by_key(|m| m.id);
@@ -815,7 +914,7 @@ impl<R: Read + Seek> Backup<R> {
             66 => by_id.contains_key(&id),
             _ => false,
         })?;
-        let text = |key: Key| -> Option<String> { pieces.get(&key).map(|p| cp1252(&p.values().flatten().copied().collect::<Vec<u8>>())) };
+        let text = |key: Key| -> Option<String> { pieces.get(&key).map(|p| sql_text(&p.values().flatten().copied().collect::<Vec<u8>>())) };
         let definition = |id: u32| text((1, id, 0));
         for t in tables.iter_mut() {
             let tid = t.id;
@@ -874,56 +973,78 @@ impl<R: Read + Seek> Backup<R> {
         Ok(())
     }
 
-    /// A large value stored outside its row, given the pointer in the row: a root of type 4 whose 12-byte links (cumulative
-    /// size, page, file, slot) lead to data fragments (type 3) or to internal nodes (type 2, with 16-byte links) in
-    /// text pages. The bytes of the fragments, in link order, are the value.
-    fn lob(&mut self, ptr: &[u8]) -> Option<Vec<u8>> {
+    /// A large value stored outside its row, given the pointer in the row. A pointer of 16 bytes (`text`, `ntext`, `image`,
+    /// and `(max)` types kept out of the row) holds a timestamp and the page, file and slot of a root in a text page. The
+    /// longer ones, of large values (type 4) and of row overflow (type 2), have 12 bytes of header and then 12-byte links
+    /// (cumulative size, page, file, slot). The bytes of the data fragments, in link order, are the value.
+    fn lob(&mut self, ptr: &[u8]) -> Result<Vec<u8>, Unread> {
         let mut out = Vec::new();
-        match u16_at(ptr, 0)? {
-            4 => {
-                for l in ptr.get(12..)?.chunks_exact(12) {
-                    self.lob_node(u32_at(l, 4)?, u16_at(l, 10)? as usize, 0, &mut out)?;
-                }
+        let done = if ptr.len() == 16 {
+            let (page, file, slot) = (u32_at(ptr, 8).unwrap_or(0), u16_at(ptr, 12).unwrap_or(0), u16_at(ptr, 14).unwrap_or(0));
+            self.lob_node(file, page, slot as usize, 0, &mut out)
+        } else if ptr.len() >= 24 && (ptr.len() - 12).is_multiple_of(12) && matches!(ptr[0], 2 | 4) {
+            ptr[12..].chunks_exact(12).try_for_each(|l| {
+                let (page, file, slot) = (u32_at(l, 4).unwrap_or(0), u16_at(l, 8).unwrap_or(0), u16_at(l, 10).unwrap_or(0));
+                self.lob_node(file, page, slot as usize, 0, &mut out)
+            })
+        } else {
+            Err(Unread::new(format!("a pointer of type {} and {} bytes is not read", ptr.first().copied().unwrap_or(0), ptr.len())))
+        };
+        match done {
+            Ok(()) => Ok(out),
+            Err(why) => {
+                let at = if why.example.is_empty() { String::new() } else { format!(", {}", why.example) };
+                Err(Unread { cause: why.cause, example: format!("{}{}", pointer_hex(ptr), at) })
             }
-            // the 16-byte or 24-byte pointer of text, ntext and image columns: type, blob id, page, file, slot of a root in a text page
-            _ if ptr.len() == 16 || ptr.len() == 24 => self.lob_node(u32_at(ptr, 8)?, u16_at(ptr, 14)? as usize, 0, &mut out)?,
-            _ => return None,
         }
-        Some(out)
     }
 
-    fn lob_node(&mut self, page: u32, slot: usize, depth: u8, out: &mut Vec<u8>) -> Option<()> {
+    fn lob_node(&mut self, file: u16, page: u32, slot: usize, depth: u8, out: &mut Vec<u8>) -> Result<(), Unread> {
+        let fail = |cause: String| Unread { cause, example: format!("page {}:{} slot {}", file, page, slot) };
         if depth > 6 {
-            return None;
+            return Err(fail("the tree of a large value is too deep".into()));
         }
-        let p = self.page(page).ok()?;
-        let off = *Self::slots(&p).get(slot)?;
-        let len = u16_at(&p, off + 2)? as usize;
-        let rec = p.get(off..off + len)?;
-        match u16_at(rec, 12)? {
-            3 => out.extend_from_slice(rec.get(14..)?),
+        let p = self.file_page(file, page).map_err(|_| fail("a page of a large value is not in the backup".into()))?;
+        let cut = || fail("a record of a large value is cut short".into());
+        let off = *Self::slots(&p).get(slot).ok_or_else(|| fail("a slot of a large value is not on its page".into()))?;
+        let len = u16_at(&p, off + 2).ok_or_else(cut)? as usize;
+        let rec = p.get(off..off + len).ok_or_else(cut)?;
+        let link = |at: usize, n: usize| rec.get(at..at + n).ok_or_else(cut);
+        match u16_at(rec, 12).ok_or_else(cut)? {
+            // a small value in its root: the length at 14, the bytes at 20
+            0 => {
+                let n = u16_at(rec, 14).ok_or_else(cut)? as usize;
+                out.extend_from_slice(link(20, n)?);
+            }
+            3 => out.extend_from_slice(rec.get(14..).ok_or_else(cut)?),
             2 => {
-                let n = (u32_at(rec, 16)? as usize).min(len.saturating_sub(20) / 16);
+                let n = (u32_at(rec, 16).ok_or_else(cut)? as usize).min(len.saturating_sub(20) / 16);
                 for k in 0..n {
-                    let l = rec.get(20 + 16 * k..36 + 16 * k)?;
-                    self.lob_node(u32_at(l, 8)?, u16_at(l, 14)? as usize, depth + 1, out)?;
+                    let l = link(20 + 16 * k, 16)?;
+                    self.lob_node(u16_at(l, 12).unwrap_or(0), u32_at(l, 8).unwrap_or(0), u16_at(l, 14).unwrap_or(0) as usize, depth + 1, out)?;
                 }
             }
             // a root: 24 bytes of header (type, room for links, number of links) and then 12-byte links like those of a type 4 pointer
             5 => {
-                let n = (u32_at(rec, 16)? as usize).min(len.saturating_sub(24) / 12);
+                let n = (u32_at(rec, 16).ok_or_else(cut)? as usize).min(len.saturating_sub(24) / 12);
                 for k in 0..n {
-                    let l = rec.get(24 + 12 * k..36 + 12 * k)?;
-                    self.lob_node(u32_at(l, 4)?, u16_at(l, 10)? as usize, depth + 1, out)?;
+                    let l = link(24 + 12 * k, 12)?;
+                    self.lob_node(u16_at(l, 8).unwrap_or(0), u32_at(l, 4).unwrap_or(0), u16_at(l, 10).unwrap_or(0) as usize, depth + 1, out)?;
                 }
             }
-            _ => return None,
+            other => return Err(fail(format!("a record of type {} in a large value is not read", other))),
         }
-        Some(())
+        Ok(())
+    }
+
+    /// Whether the 16 or 24 bytes in the row of a `text`, `ntext` or `image` column are a pointer (their file id is that of
+    /// a data file) and not a value kept in the row by the `text in row` option.
+    fn is_text_pointer(files: &HashSet<u16>, b: &[u8]) -> bool {
+        matches!(b.len(), 16 | 24) && u16_at(b, 12).is_some_and(|f| files.contains(&f))
     }
 
     /// Stream the rows of a table in batches (512 rows at a time) without collecting them all into memory.
-    pub fn stream_rows<F>(&mut self, t: &TableMeta, mut on_batch: F) -> Res<HashMap<String, u64>>
+    pub fn stream_rows<F>(&mut self, t: &TableMeta, mut on_batch: F) -> Res<HashMap<String, Skip>>
     where
         F: FnMut(Vec<Vec<Value>>) -> Res<()>,
     {
@@ -931,6 +1052,7 @@ impl<R: Read + Seek> Backup<R> {
         let Some((obj, idx, clustered)) = t.data else { return Ok(skipped) };
         let cols: Vec<&ColMeta> = t.cols.iter().filter(|c| !c.computed).collect();
         let plan = Plan::new(t, &cols);
+        let files = self.files.clone();
         let mut batch = Vec::with_capacity(512);
         for pid in self.leaf_pages(obj, idx, clustered) {
             let p = self.page(pid)?;
@@ -939,7 +1061,7 @@ impl<R: Read + Seek> Backup<R> {
                 if !matches!(r.kind(), 0 | 1) {
                     continue;
                 }
-                batch.push(plan.decode(&r, &cols, &mut skipped, &mut |ptr| self.lob(ptr)));
+                batch.push(plan.decode(&r, &cols, &files, &mut skipped, &mut |ptr| self.lob(ptr)));
                 if batch.len() >= 512 {
                     on_batch(std::mem::replace(&mut batch, Vec::with_capacity(512)))?;
                 }
@@ -957,6 +1079,7 @@ impl<R: Read + Seek> Backup<R> {
         let Some((obj, idx, clustered)) = t.data else { return Ok(out) };
         let cols: Vec<&ColMeta> = t.cols.iter().filter(|c| !c.computed).collect();
         let plan = Plan::new(t, &cols);
+        let files = self.files.clone();
         let mut skipped = HashMap::new();
         for pid in self.leaf_pages(obj, idx, clustered) {
             let p = self.page(pid)?;
@@ -965,7 +1088,7 @@ impl<R: Read + Seek> Backup<R> {
                 if !matches!(r.kind(), 0 | 1) {
                     continue;
                 }
-                out.push(plan.decode(&r, &cols, &mut skipped, &mut |ptr| self.lob(ptr)));
+                out.push(plan.decode(&r, &cols, &files, &mut skipped, &mut |ptr| self.lob(ptr)));
                 if out.len() >= limit {
                     return Ok(out);
                 }
@@ -985,6 +1108,9 @@ impl<R: Read + Seek> Backup<R> {
         Ok(out)
     }
 }
+
+/// Reads the large value that a pointer in a row leads to.
+type LobReader<'a> = &'a mut dyn FnMut(&[u8]) -> Result<Vec<u8>, Unread>;
 
 /// How the columns of a table are laid out in its records.
 struct Plan {
@@ -1076,7 +1202,7 @@ impl Plan {
         Plan { cols }
     }
 
-    fn decode(&self, r: &Rec, cols: &[&ColMeta], skipped: &mut HashMap<String, u64>, lob: &mut dyn FnMut(&[u8]) -> Option<Vec<u8>>) -> Vec<Value> {
+    fn decode(&self, r: &Rec, cols: &[&ColMeta], files: &HashSet<u16>, skipped: &mut HashMap<String, Skip>, lob: LobReader) -> Vec<Value> {
         let mut row = Vec::with_capacity(cols.len());
         for (i, c) in cols.iter().enumerate() {
             let (kind, nullbit) = self.cols[i];
@@ -1084,30 +1210,28 @@ impl Plan {
                 row.push(Value::Null);
                 continue;
             }
-            let v = match kind {
-                Kind::Fixed(pos, n) => r.fixed(pos, n).and_then(|b| fixed_value(c, b)),
-                Kind::Bit(pos, bit) => r.fixed(pos, 1).map(|b| Value::Bit(b[0] >> bit & 1 != 0)),
+            let form = || Unread::new(format!("a value of type {} is in a form that is not read", c.xtype));
+            let offsets = || Unread::new("the value is not where the record says");
+            let v: Result<Value, Unread> = match kind {
+                Kind::Fixed(pos, n) => r.fixed(pos, n).ok_or_else(offsets).and_then(|b| fixed_value(c, b).ok_or_else(form)),
+                Kind::Bit(pos, bit) => r.fixed(pos, 1).map(|b| Value::Bit(b[0] >> bit & 1 != 0)).ok_or_else(offsets),
                 Kind::Var(k) => match r.var(k) {
-                    // text, ntext and image keep a 16-byte or 24-byte pointer in the row (even without complex bit 0x8000)
-                    Some((b, false)) if matches!(c.xtype, 34 | 35 | 99) => {
-                        if b.len() == 16 || b.len() == 24 {
-                            lob(b).and_then(|v| var_value(c, &v)).or_else(|| var_value(c, b))
-                        } else {
-                            var_value(c, b)
-                        }
+                    // text, ntext and image keep a pointer in the row, with or without the complex bit; what it leads to
+                    // must be read, as the bytes of the pointer are not the value
+                    Some((b, complex)) if complex || (matches!(c.xtype, 34 | 35 | 99) && Backup::<std::io::Empty>::is_text_pointer(files, b)) => {
+                        lob(b).and_then(|v| var_value(c, &v).ok_or_else(form))
                     }
-                    Some((b, false)) => var_value(c, b),
-                    Some((b, true)) => lob(b).and_then(|v| var_value(c, &v)),
+                    Some((b, _)) => var_value(c, b).ok_or_else(form),
                     // a trailing variable-length column of zero length is not stored at all
-                    None if k >= r.nvar => var_value(c, &[]),
-                    None => None,
+                    None if k >= r.nvar => var_value(c, &[]).ok_or_else(form),
+                    None => Err(offsets()),
                 },
-                Kind::Unknown => None,
+                Kind::Unknown => Err(Unread::new("the column's place in the record is not in the catalog")),
             };
             match v {
-                Some(v) => row.push(v),
-                None => {
-                    *skipped.entry(c.name.clone()).or_default() += 1;
+                Ok(v) => row.push(v),
+                Err(why) => {
+                    skipped.entry(c.name.clone()).or_default().add(why);
                     if c.nullable {
                         row.push(Value::Null);
                     } else {
@@ -1192,6 +1316,17 @@ const CP1252: [char; 32] = [
 
 fn cp1252(b: &[u8]) -> String {
     b.iter().map(|&c| if (0x80..0xA0).contains(&c) { CP1252[(c - 0x80) as usize] } else { c as char }).collect()
+}
+
+/// The text of a view, procedure, constraint and so on: 8-bit characters, or UTF-16 for a text that needs it. SQL text holds
+/// no NUL characters, so zero bytes mean UTF-16.
+fn sql_text(b: &[u8]) -> String {
+    if b.len().is_multiple_of(2) && b.contains(&0) {
+        let s = utf16(b);
+        s.strip_prefix('\u{feff}').map(str::to_string).unwrap_or(s)
+    } else {
+        cp1252(b)
+    }
 }
 
 fn time_of(b: &[u8], scale: u8) -> Option<NaiveTime> {
@@ -1324,11 +1459,161 @@ mod tests {
         assert!(pointers.len() >= 100, "{}", pointers.len());
         let mut sized = 0;
         for ptr in &pointers {
-            let v = b.lob(ptr).unwrap_or_else(|| panic!("pointer {:02x?}", ptr));
+            let v = b.lob(ptr).unwrap_or_else(|e| panic!("{} {}", e.cause, e.example));
             assert!(!v.is_empty());
             sized += v.len();
         }
         assert!(sized > 100_000, "{}", sized);
+    }
+
+    type Mem = Backup<std::io::Cursor<Vec<u8>>>;
+
+    /// A page of a file: its type and its records.
+    fn page_of(typ: u8, records: &[Vec<u8>]) -> Vec<u8> {
+        let mut p = vec![0u8; PAGE];
+        p[0] = 1;
+        p[1] = typ;
+        p[22..24].copy_from_slice(&(records.len() as u16).to_le_bytes());
+        let mut at = 96;
+        for (i, r) in records.iter().enumerate() {
+            p[at..at + r.len()].copy_from_slice(r);
+            p[PAGE - 2 * (i + 1)..PAGE - 2 * i].copy_from_slice(&(at as u16).to_le_bytes());
+            at += r.len() + r.len() % 2;
+        }
+        p
+    }
+
+    /// A backup that holds just these pages: ((file, page), bytes).
+    fn memory(pages: Vec<((u16, u32), Vec<u8>)>) -> Mem {
+        // a stream that starts like an uncompressed backup is read as it is
+        let mut bytes = b"TAPE".to_vec();
+        let mut loc = HashMap::new();
+        for (id, p) in pages {
+            loc.insert(id, bytes.len() as u64);
+            bytes.extend(p);
+        }
+        let files = loc.keys().map(|k: &(u16, u32)| k.0).collect();
+        let ex = Expanded::open(std::io::Cursor::new(bytes)).unwrap().unwrap();
+        Backup { ex, loc, by_obj: HashMap::new(), links: HashMap::new(), files, db_name: String::new(), schemas: HashMap::new() }
+    }
+
+    /// A record of a text page: its type and what follows it.
+    fn text_record(kind: u16, body: &[u8]) -> Vec<u8> {
+        let mut r = vec![0u8; 14];
+        r[2..4].copy_from_slice(&((14 + body.len()) as u16).to_le_bytes());
+        r[12..14].copy_from_slice(&kind.to_le_bytes());
+        r.extend_from_slice(body);
+        r
+    }
+
+    fn small_root(data: &[u8]) -> Vec<u8> {
+        let mut body = (data.len() as u16).to_le_bytes().to_vec();
+        body.extend_from_slice(&[0; 4]);
+        body.extend_from_slice(data);
+        text_record(0, &body)
+    }
+
+    fn pointer16(file: u16, page: u32, slot: u16) -> Vec<u8> {
+        let mut b = vec![0, 0, 0xD1, 7, 0, 0, 0, 0];
+        b.extend_from_slice(&page.to_le_bytes());
+        b.extend_from_slice(&file.to_le_bytes());
+        b.extend_from_slice(&slot.to_le_bytes());
+        b
+    }
+
+    /// A pointer with a 12-byte header and 12-byte links to (file, page, slot).
+    fn pointer_with_links(kind: u8, level: u8, links: &[(u16, u32, u16)]) -> Vec<u8> {
+        let mut b = vec![0u8; 12];
+        b[0] = kind;
+        b[1] = level;
+        for (file, page, slot) in links {
+            b.extend_from_slice(&0u32.to_le_bytes());
+            b.extend_from_slice(&page.to_le_bytes());
+            b.extend_from_slice(&file.to_le_bytes());
+            b.extend_from_slice(&slot.to_le_bytes());
+        }
+        b
+    }
+
+    /// The forms of large values: row overflow (type 2), a large value (type 4, at any level), a small value in its root, and
+    /// a page in a second data file. The sample backup has no user column of these forms, so they are built here.
+    #[test]
+    fn large_values_are_followed_in_each_form() {
+        let mut b = memory(vec![
+            ((1, 20), page_of(3, &[text_record(3, b"first "), small_root(b"small"), text_record(9, b"?")])),
+            ((3, 7), page_of(3, &[text_record(3, b"second"), small_root(b"other file")])),
+        ]);
+        assert_eq!(b.lob(&pointer_with_links(2, 0, &[(1, 20, 0)])).unwrap(), b"first ");
+        assert_eq!(b.lob(&pointer_with_links(4, 1, &[(1, 20, 0), (3, 7, 0)])).unwrap(), b"first second");
+        assert_eq!(b.lob(&pointer16(1, 20, 1)).unwrap(), b"small");
+        assert_eq!(b.lob(&pointer16(3, 7, 1)).unwrap(), b"other file");
+        // what cannot be read says why, and where
+        let e = b.lob(&pointer16(1, 20, 2)).unwrap_err();
+        assert_eq!(e.cause, "a record of type 9 in a large value is not read");
+        assert!(e.example.starts_with("16-byte pointer 0x0000D1") && e.example.ends_with("page 1:20 slot 2"), "{}", e.example);
+        assert_eq!(b.lob(&pointer16(1, 99, 0)).unwrap_err().cause, "a page of a large value is not in the backup");
+        assert_eq!(b.lob(&pointer_with_links(8, 0, &[(1, 20, 0)])).unwrap_err().cause, "a pointer of type 8 and 24 bytes is not read");
+    }
+
+    /// A row with one variable-length column.
+    fn row_with(value: &[u8], complex: bool) -> Vec<u8> {
+        // status (null bitmap, variable columns), unused, end of the fixed part, column count, null bits, variable count, end
+        let mut r = vec![0x30, 0, 4, 0, 1, 0, 0, 1, 0];
+        let end = (r.len() + 2 + value.len()) as u16 | if complex { 0x8000 } else { 0 };
+        r.extend_from_slice(&end.to_le_bytes());
+        r.extend_from_slice(value);
+        r
+    }
+
+    /// A `text` column whose pointer cannot be followed is NULL and counted with the cause, never the bytes of the pointer; a
+    /// value kept in the row is the value.
+    #[test]
+    fn a_pointer_that_cannot_be_followed_is_not_taken_for_the_value() {
+        let col = ColMeta { colid: 1, name: "notes".into(), xtype: 35, utype: 0, length: 16, prec: 0, scale: 0, status: 0, ty: DataType::Text, nullable: true, identity: None, computed: false, definition: None, persisted: false };
+        let plan = Plan { cols: vec![(Kind::Var(0), 0)] };
+        let mut b = memory(vec![((1, 20), page_of(3, &[small_root(b"short note")]))]);
+        let files = b.files.clone();
+        let mut skipped = HashMap::new();
+        let mut decode = |value: &[u8], complex: bool, skipped: &mut HashMap<String, Skip>| {
+            let row = row_with(value, complex);
+            plan.decode(&Rec::new(&row, 0).unwrap(), &[&col], &files, skipped, &mut |ptr| b.lob(ptr)).remove(0)
+        };
+        for complex in [false, true] {
+            assert_eq!(decode(&pointer16(1, 20, 0), complex, &mut skipped).to_string(), "short note");
+        }
+        for text in ["sixteen letters!", "twenty-four characters!!", "other"] {
+            assert_eq!(decode(text.as_bytes(), false, &mut skipped).to_string(), text);
+        }
+        assert!(skipped.is_empty(), "{:?}", skipped);
+        for complex in [false, true] {
+            assert!(decode(&pointer16(1, 99, 0), complex, &mut skipped).is_null());
+        }
+        let s = &skipped["notes"];
+        assert_eq!(s.count, 2);
+        assert!(s.describe().starts_with("2 x a page of a large value is not in the backup [for example 16-byte pointer 0x"), "{}", s.describe());
+    }
+
+    /// Pages that the PFS page of their file marks as free hold rows of before, and are not read.
+    #[test]
+    fn pages_that_are_not_allocated_are_left_out() {
+        let mut pfs = page_of(PFS_PAGE, &[]);
+        pfs[PFS_BYTES + 20] = PFS_ALLOCATED | 4;
+        pfs[PFS_BYTES + 21] = 4;
+        let mut b = memory(vec![((1, 1), pfs), ((1, 20), page_of(1, &[])), ((1, 21), page_of(1, &[])), ((1, PFS_SPAN + 5), page_of(1, &[]))]);
+        // the last page is in an interval whose PFS page is not in the backup: it stays
+        b.by_obj.insert((5, 0), vec![20, 21, PFS_SPAN + 5]);
+        b.drop_free_pages().unwrap();
+        assert_eq!(b.by_obj[&(5, 0)], vec![20, PFS_SPAN + 5]);
+    }
+
+    /// The text of a module is 8-bit, or UTF-16 when it has characters that need it.
+    #[test]
+    fn module_text_in_utf16_is_recognised() {
+        let text = "CREATE VIEW v AS SELECT N'\u{4e2d}' AS c";
+        let wide: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        assert_eq!(sql_text(&wide), text);
+        assert_eq!(sql_text(&[&[0xFF, 0xFE][..], &wide].concat()), text);
+        assert_eq!(sql_text(b"SELECT 'caf\xe9 \x80'"), "SELECT 'caf\u{e9} \u{20ac}'");
     }
 
     fn variants(b: &mut Backup<std::io::BufReader<std::fs::File>>, obj: u32, col: usize) -> Vec<Vec<u8>> {

@@ -21,8 +21,10 @@ pub struct Report {
     pub database: String,
     pub tables: usize,
     pub rows: u64,
-    /// (table, column, number of values left NULL because they are not decoded)
-    pub skipped: Vec<(String, String, u64)>,
+    /// the columns with values that could not be read
+    pub skipped: Vec<Skipped>,
+    /// (table, rows read, rows that the backup's catalog states) for the tables where the two differ
+    pub row_counts: Vec<(String, u64, u64)>,
     /// computed columns, which are not created
     pub computed: Vec<(String, String)>,
     /// PRIMARY KEY and UNIQUE constraints, other indexes, FOREIGN KEY, DEFAULT and CHECK constraints that were created
@@ -42,6 +44,29 @@ pub struct Report {
     pub alias_types: usize,
     /// what could not be created, and why
     pub problems: Vec<String>,
+}
+
+/// The values of a column that were not restored, and why.
+#[derive(Debug)]
+pub struct Skipped {
+    pub table: String,
+    pub column: String,
+    pub ty: String,
+    pub count: u64,
+    pub causes: String,
+}
+
+impl Report {
+    /// What to tell the user about values and rows that may be missing or wrong.
+    pub fn data_warnings(&self) -> Vec<String> {
+        let values = self.skipped.iter().map(|s| {
+            format!("Warning: {} value(s) of {}.{} ({}) could not be read and were set to NULL (or to an empty value where NULL is not allowed): {}.", s.count, s.table, s.column, s.ty, s.causes)
+        });
+        let rows = self.row_counts.iter().map(|(t, read, stated)| {
+            format!("Warning: {} row(s) were read from {}, but the backup's catalog says it has {}.", read, t, stated)
+        });
+        values.chain(rows).collect()
+    }
 }
 
 fn quote(n: &str) -> String {
@@ -262,7 +287,7 @@ pub fn convert(src: &str, out: &str) -> Result<Report, String> {
     let of_kind = |k: &[&[u8; 2]]| -> Vec<&ModuleMeta> { modules.iter().filter(|m| k.contains(&&m.kind)).collect() };
     // functions that no definition was found for (encrypted) or that are not T-SQL
     for m in modules.iter().filter(is_function).filter(|m| m.definition.is_none()) {
-        report.problems.push(format!("function {}.{} was not created: its text is not in the backup (encrypted?)", m.schema, m.name));
+        report.problems.push(format!("function {}.{} was not created: its text is not in the backup (encrypted?) or could not be read", m.schema, m.name));
     }
     create_modules(&mut conn, &of_kind(&[b"V "]), &mut report);
     create_modules(&mut conn, &of_kind(&[b"P "]), &mut report);
@@ -380,8 +405,14 @@ pub fn convert(src: &str, out: &str) -> Result<Report, String> {
                 Ok(())
             })?;
 
-            for (c, n) in &skipped {
-                report.skipped.push((tn.clone(), c.clone(), *n));
+            let mut skipped: Vec<_> = skipped.into_iter().collect();
+            skipped.sort_by(|a, b| a.0.cmp(&b.0));
+            for (column, skip) in skipped {
+                let ty = t.cols.iter().find(|c| c.name == column).map(|c| type_sql(&c.ty)).unwrap_or_default();
+                report.skipped.push(Skipped { table: tn.clone(), column, ty, count: skip.count, causes: skip.describe() });
+            }
+            if table_rows != t.rows {
+                report.row_counts.push((tn.clone(), table_rows, t.rows));
             }
             report.rows += table_rows;
         }
@@ -613,7 +644,7 @@ fn create_modules(conn: &mut crate::Connection, mods: &[&ModuleMeta], report: &m
     for m in mods {
         match &m.definition {
             Some(_) => pending.push((m, String::new())),
-            None => report.problems.push(format!("{}.{} was not created: its text is not in the backup (encrypted?)", m.schema, m.name)),
+            None => report.problems.push(format!("{}.{} was not created: its text is not in the backup (encrypted?) or could not be read", m.schema, m.name)),
         }
     }
     loop {

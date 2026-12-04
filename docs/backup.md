@@ -290,15 +290,29 @@ pages in file order; the page number of each is in its own header (offset 32), s
   the columns of the key in the referencing and the referenced table (`depsubid` is the position). The status bit 0x4000 of a
   foreign key is `ON DELETE CASCADE`.
 * **Large values** (`src/sqlbak.rs`, `lob`): a variable-length column whose end offset has the high bit set holds a pointer
-  instead of the value. A pointer of type 4 has a 12-byte header and then 12-byte links (cumulative size, page, file, slot);
-  each leads to a data fragment (type 3) of a text page (a record with a 14-byte header, the data after it, up to 8,040
-  bytes) or to an internal node (type 2: 20 bytes of header, then 16-byte links). The data of the fragments in order is the
-  value. The 16-byte pointer of `text`, `ntext` and `image` columns (type 0: blob id, page, file, slot) leads to a root record in
-  a text page (type 5: 24 bytes of header, with the number of links at 16, then 12-byte links like those above), or to the data
-  directly. It was checked on the 100-odd such pointers of the system tables of the sample (the XML schema components,
-  object 145), not on a user table: the sample has no `text`, `ntext` or `image` column. A value that is not behind a pointer
-  (the form of `text in row`) is not read. A trailing variable-length column
-  of zero length is not stored at all, and is an empty value if its null bit is not set.
+  instead of the value. A pointer of 16 bytes (`text`, `ntext` and `image` columns, and `(max)` types kept out of the row) is a
+  timestamp, page, file and slot, and leads to a record in a text page. A longer pointer has a 12-byte header whose first byte
+  is the type (4 a large value, 2 row overflow) and then 12-byte links (cumulative size, page, file, slot). The records of text
+  pages are told apart by a type after the 4-byte record header and 8-byte blob id: 3 a data fragment (the data from byte 14,
+  up to 8,040 bytes), 0 a small value in its root (length at 14, data at 20), 2 an internal node (20 bytes of header, then
+  16-byte links) and 5 a root (24 bytes of header, with the number of links at 16, then 12-byte links). The data of the
+  fragments in order is the value. The file number of a link is followed, so large values in a second data file are found.
+  **How far each form is checked:** type 4 and the 16-byte pointers to roots and fragments were checked on the sample (XML
+  values, and the 100-odd pointers of its system tables, object 145). Row overflow, small roots and other data files are
+  built from knowledge of the format and tested only on hand-made pages: the sample has no user column of these forms. A
+  `text`, `ntext` or `image` value kept in the row (`text in row`) is taken as the value unless its 16 or 24 bytes carry the
+  number of a data file where a pointer has it. A trailing variable-length column of zero length is not stored at all, and is
+  an empty value if its null bit is not set.
+* **Free pages**: a backup holds whole extents, so it can hold pages that are no longer allocated, whose headers still name
+  the table and whose records are old rows. The PFS pages (type 11: page 1 of a file, then every 8088th) have a byte for each
+  page from offset 100, with 0x40 for an allocated page; data pages without it are not read.
+* **Text of modules and constraints**: 8-bit characters, or UTF-16 when the text needs it (told apart by the zero bytes). A
+  text with a piece that cannot be read is left out as a whole, and the restore says the object was not created.
+* **When something cannot be read**: the value is NULL (an empty value where the column does not allow NULL) and the restore
+  warns with the table, column, type, count and cause, with the bytes of one pointer and the page it led to as an example, not
+  the bytes of any value. It also warns when the rows read from a table are not as many as the backup's catalog says.
+  `tsql-bakinfo FILE.bak --tables` shows the same without restoring. Only one partition of a partitioned table is read; the
+  row count warning shows that.
 * **`sql_variant`**: the base type, a byte that is 1, the properties of the type, and the value in the form of the type.
   Seen in the system tables of the sample and decoded: `tinyint`, `int`, `bigint`, `bit` (no properties), `nvarchar` (maximum
   length in bytes as 2 bytes, then the 4-byte collation id, then UTF-16) and `varbinary` (maximum length, then the bytes);
