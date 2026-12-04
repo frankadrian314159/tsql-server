@@ -712,7 +712,9 @@ to this server's format in a temporary file, as a single-node restore does).
   security policies. `WITH CONTINUE_AFTER_ERROR` restores the rest and says what it left out (as messages
   beginning `Not restored:`), including views and procedures that could not be made without what was left out. Never restored,
   with a message: the database's users, roles and permissions (the
-  database keeps its own), and disabled foreign keys (the cluster enforces every foreign key it knows). XML and spatial indexes
+  database keeps its own), and disabled foreign keys (the cluster enforces every foreign key it knows). A foreign key with an
+  `ON UPDATE` action, which a cluster does not have, is made without it and a warning names it (an update of the key is then
+  refused while rows refer to it). XML and spatial indexes
   and full-text catalogs and indexes are restored (the catalogs before the tables, the indexes after them).
 * **The database.** The objects go into the cluster's database of the name the statement gives (`RESTORE DATABASE advw ...` makes
   `advw` on the control node and on every shard if the cluster does not have it; see *Databases*), and the session is in the database
@@ -769,6 +771,9 @@ their key columns to null; `TRUNCATE` or `DROP` of a table that is referred to i
 checks run inside the statement's transaction, so a transaction sees its own changes, but **nothing locks the rows the checks
 read across shards**: two sessions at the same moment can still produce an orphan (a child inserted while its parent is
 deleted). `ON UPDATE` actions other than `NO ACTION` and `SET DEFAULT` are not supported.
+
+The catalog views (`sys.foreign_keys`, `sys.foreign_key_columns`, `sp_fkeys`, what SSMS reads) list these keys: the control
+node tells its engine of them for the catalog only, and the engine does not enforce them.
 
 ## Serving SQL Server clients
 

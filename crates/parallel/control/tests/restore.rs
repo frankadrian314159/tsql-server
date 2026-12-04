@@ -466,3 +466,25 @@ GO";
     assert_eq!(rows_of(&s.execute("SELECT COUNT(*) FROM audit_log")), vec![vec!["2".to_string()]]);
     let _ = std::fs::remove_file(&path);
 }
+
+#[test]
+fn a_foreign_key_with_an_on_update_action_is_restored_without_it_and_listed() {
+    let h = start(2);
+    let path = backup_path("onupdate");
+    let src_server = Server::new();
+    let _src = source(&src_server, &path, "CREATE TABLE a (id INT PRIMARY KEY);
+CREATE TABLE b (id INT PRIMARY KEY, aid INT NULL CONSTRAINT fk_ab REFERENCES a (id) ON DELETE CASCADE ON UPDATE CASCADE);
+INSERT a VALUES (1);
+INSERT b VALUES (1, 1);");
+    let mut s = h.cluster.session();
+    let r = s.execute(&format!("RESTORE DATABASE shop FROM DISK = '{}'", path));
+    ok(&r, "the restore");
+    assert!(messages(&r).iter().any(|m| m.starts_with("Warning: foreign key [fk_ab] was created without ON UPDATE CASCADE")), "{:?}", messages(&r));
+    ok(&s.execute("USE shop"), "USE shop");
+    assert_eq!(rows_of(&s.execute("SELECT delete_referential_action_desc, update_referential_action_desc FROM sys.foreign_keys WHERE name = 'fk_ab'")), vec![vec!["CASCADE".to_string(), "NO_ACTION".to_string()]]);
+    // enforced: the key cannot be changed while a row refers to it, and a delete cascades
+    assert_eq!(s.execute("UPDATE a SET id = 2 WHERE id = 1").first_error().map(|e| e.number), Some(547));
+    ok(&s.execute("DELETE FROM a WHERE id = 1"), "the delete");
+    assert_eq!(rows_of(&s.execute("SELECT COUNT(*) FROM b")), vec![vec!["0".to_string()]]);
+    let _ = std::fs::remove_file(&path);
+}

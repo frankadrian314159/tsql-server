@@ -34,7 +34,7 @@ pub fn constraint_objects(db: &crate::catalog::Database) -> Vec<ConstraintObject
             for (n, u) in t.uniques.iter().filter(|u| !u.is_index).enumerate() {
                 add(&u.name, t.object_id * 1000 + 901 + n as i32, "UQ", "UNIQUE_CONSTRAINT");
             }
-            for (k, f) in t.fks.iter().enumerate() {
+            for (k, f) in t.catalog_fks().enumerate() {
                 add(&f.name, t.object_id * 1000 + 1 + k as i32, "F", "FOREIGN_KEY_CONSTRAINT");
             }
             for (k, ck) in t.checks.iter().enumerate() {
@@ -1509,7 +1509,7 @@ impl<'a> Engine<'a> {
                     let mut rows = vec![];
                     for o in db.objects.values() {
                         if let Object::Table(t) = o {
-                            for (k, f) in t.fks.iter().enumerate() {
+                            for (k, f) in t.catalog_fks().enumerate() {
                                 let rid = match db.objects.get(&f.ref_key) {
                                     Some(Object::Table(p)) => p.object_id,
                                     _ => 0,
@@ -1652,7 +1652,7 @@ impl<'a> Engine<'a> {
                     let mut rows = vec![];
                     for o in db.objects.values() {
                         if let Object::Table(t) = o {
-                            for (k, f) in t.fks.iter().enumerate() {
+                            for (k, f) in t.catalog_fks().enumerate() {
                                 let refd = match db.objects.get(&f.ref_key) {
                                     Some(Object::Table(p)) => Some(p),
                                     _ => None,
@@ -2224,7 +2224,7 @@ impl<'a> Engine<'a> {
                             for u in t.uniques.iter().filter(|u| !u.is_index) {
                                 add(&u.name, "UNIQUE");
                             }
-                            for f in &t.fks {
+                            for f in t.catalog_fks() {
                                 add(&f.name, "FOREIGN KEY");
                             }
                             for c in &t.checks {
@@ -2245,7 +2245,7 @@ impl<'a> Engine<'a> {
                             for u in t.uniques.iter().filter(|u| !u.is_index) {
                                 keys.push((&u.name, &u.cols));
                             }
-                            for f in &t.fks {
+                            for f in t.catalog_fks() {
                                 keys.push((&f.name, &f.cols));
                             }
                             for (n, cols) in keys {
@@ -2296,7 +2296,7 @@ impl<'a> Engine<'a> {
                     let mut rows = vec![];
                     for o in db.objects.values() {
                         if let Object::Table(t) = o {
-                            for f in &t.fks {
+                            for f in t.catalog_fks() {
                                 let (usch, uname) = match db.objects.get(&f.ref_key) {
                                     Some(Object::Table(p)) => {
                                         let by_cols = |cols: &Vec<usize>| cols.len() == f.ref_cols.len() && cols.iter().zip(&f.ref_cols).all(|(&c, n)| p.columns.get(c).is_some_and(|x| x.name.eq_ignore_ascii_case(n)));
@@ -2337,7 +2337,7 @@ impl<'a> Engine<'a> {
                                 add(&c.name, c.col.as_deref().into_iter().collect());
                             }
                             // (a foreign key is listed under the table and columns it refers to)
-                            for f in &t.fks {
+                            for f in t.catalog_fks() {
                                 if let Some(Object::Table(p)) = db.objects.get(&f.ref_key) {
                                     if by_column {
                                         for c in &f.ref_cols {

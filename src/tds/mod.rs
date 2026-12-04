@@ -59,6 +59,19 @@ const DONE_ATTN: u16 = 0x20;
 
 const TDS_74: u32 = 0x7400_0004;
 const DEFAULT_PACKET: usize = 4096;
+/// The largest packet granted on an encrypted session, as in SQL Server: a packet then fits in one TLS record.
+const MAX_TLS_PACKET: usize = 16383;
+
+/// The packet size a session gets: what the client asked for (4096 if that is not a possible size), within the limits of
+/// the listener and of encryption.
+fn granted_packet(asked: usize, max: usize, encrypted: bool) -> usize {
+    let packet = if (512..=32767).contains(&asked) { asked } else { DEFAULT_PACKET }.min(max);
+    if encrypted {
+        packet.min(MAX_TLS_PACKET)
+    } else {
+        packet
+    }
+}
 const MAX_MESSAGE: usize = 256 << 20;
 const SERVER_NAME: &str = "tsql-server";
 
@@ -81,7 +94,19 @@ impl Transport {
         if self.mux.is_some() {
             return self.mars_emit(buf);
         }
-        self.stream.write_all(buf)?;
+        self.write_units(buf, |p| u16::from_be_bytes([p[2], p[3]]) as usize)
+    }
+
+    /// Write `buf`, a run of whole TDS packets or SMP frames (`length` reads the length of the one it is given from its
+    /// header), one write each, so that under TLS each starts a record of its own, as SQL Server sends them. Windows'
+    /// SqlClient closes the connection on a record that holds the end of one packet and the start of the next.
+    fn write_units(&mut self, buf: &[u8], length: fn(&[u8]) -> usize) -> io::Result<()> {
+        let mut rest = buf;
+        while !rest.is_empty() {
+            let len = if rest.len() < 8 { rest.len() } else { length(rest).clamp(8, rest.len()) };
+            self.stream.write_all(&rest[..len])?;
+            rest = &rest[len..];
+        }
         self.stream.flush()
     }
 
@@ -1131,7 +1156,7 @@ fn handshake(server: &Server, mut t: Transport, cfg: &Config) -> io::Result<Opti
             s.t.spid = *n as u16;
         }
     }
-    let packet = if (512..=32767).contains(&login.packet_size) { login.packet_size } else { DEFAULT_PACKET }.min(cfg.max_packet);
+    let packet = granted_packet(login.packet_size, cfg.max_packet, matches!(s.t.stream, tls::Wire::Tls(_)));
     s.db = s.conn.current_database();
     let mut out = vec![];
     envchange(&mut out, 1, s.db.as_bytes(), b"master", false);
@@ -1476,5 +1501,19 @@ impl Drop for Listener {
         if self.thread.is_some() {
             self.stop_all();
         }
+    }
+}
+
+#[cfg(test)]
+mod packet_size_tests {
+    use super::granted_packet;
+
+    #[test]
+    fn an_encrypted_session_gets_packets_that_fit_in_a_tls_record() {
+        assert_eq!(granted_packet(32767, 32767, false), 32767);
+        assert_eq!(granted_packet(32767, 32767, true), 16383);
+        assert_eq!(granted_packet(8000, 32767, true), 8000);
+        assert_eq!(granted_packet(0, 32767, true), 4096);
+        assert_eq!(granted_packet(8000, 4096, false), 4096);
     }
 }

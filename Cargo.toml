@@ -1,6 +1,6 @@
 [package]
 name = "tsql-server"
-version = "0.1.0"
+version = "0.5.1"
 edition = "2021"
 description = "A clone of Microsoft SQL Server with a T-SQL engine, durable storage and a TDS listener"
 license = "MIT"

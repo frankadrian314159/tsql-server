@@ -63,6 +63,10 @@ on its own threads (one per client) and returns a handle with `local_addr()`, `w
 
 ## Encryption (TLS)
 
+On an encrypted session each TDS packet (each SMP frame with MARS) starts a TLS record of its own, and the packet size
+granted is at most 16383 bytes, both as SQL Server does. Windows' `SqlClient` closes the connection on a record that holds
+parts of two packets.
+
 `tsql-serve` offers TLS by default, with a self-signed certificate generated at start-up (as SQL Server does when no
 certificate is installed); so does a cluster's control node (`tsql-cluster --listen`), which takes the same flags and
 requires `--force-encryption` to listen beyond this machine ([distributed.md](distributed.md#security)). Clients must

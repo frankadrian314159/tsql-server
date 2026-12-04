@@ -2194,3 +2194,26 @@ fn trigger_metadata_synchronized_to_mirror_sysviews() {
     assert!(r.first_error().is_none(), "{:?}", r.first_error());
     assert!(!r.resultsets()[0].rows.is_empty());
 }
+
+#[test]
+fn the_catalog_views_list_the_foreign_keys_the_control_node_enforces() {
+    let mut p = Pair::new(2);
+    p.both("CREATE TABLE parent (id INT PRIMARY KEY)");
+    p.both("CREATE TABLE child (id INT PRIMARY KEY, pid INT NULL, CONSTRAINT fk_child FOREIGN KEY (pid) REFERENCES parent (id) ON DELETE CASCADE)");
+    p.both("CREATE TABLE other (id INT PRIMARY KEY, pid INT NULL)");
+    p.both("ALTER TABLE other ADD CONSTRAINT fk_other FOREIGN KEY (pid) REFERENCES parent (id)");
+    let keys = "SELECT name, OBJECT_NAME(parent_object_id), OBJECT_NAME(referenced_object_id), delete_referential_action_desc FROM sys.foreign_keys ORDER BY name";
+    let columns = "SELECT OBJECT_NAME(parent_object_id), parent_column_id, referenced_column_id FROM sys.foreign_key_columns ORDER BY 1";
+    let objects = "SELECT name FROM sys.objects WHERE type = 'F' ORDER BY name";
+    let schema = "SELECT CONSTRAINT_NAME, DELETE_RULE FROM INFORMATION_SCHEMA.REFERENTIAL_CONSTRAINTS ORDER BY CONSTRAINT_NAME";
+    for q in [keys, columns, objects, schema] {
+        p.check(q, true);
+    }
+    assert_eq!(rows_of(&p.cl.execute(objects)).len(), 2);
+    // the list follows the changes
+    p.both("ALTER TABLE other DROP CONSTRAINT fk_other");
+    p.check(keys, true);
+    assert_eq!(rows_of(&p.cl.execute(objects)).len(), 1);
+    p.both("DROP TABLE child");
+    assert_eq!(rows_of(&p.cl.execute(keys)).len(), 0);
+}

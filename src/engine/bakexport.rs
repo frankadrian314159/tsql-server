@@ -183,10 +183,10 @@ fn table_meta(db: &Database, t: &Table, schema_ids: &HashMap<String, u32>) -> Ta
         if let Some(text) = &c.default_text {
             let name = c.default_name.clone().unwrap_or_else(|| format!("DF__{}__{}__{:08X}", t.name, c.name, (t.object_id as u32).wrapping_mul(31).wrapping_add(i as u32)));
             // a backup keeps the expression of a default in parentheses; the engine keeps it without them
-            defaults.push(Constraint { name, column: i as u32 + 1, definition: format!("({})", text) });
+            defaults.push(Constraint { name, column: i as u32 + 1, definition: format!("({})", text), disabled: false });
         }
     }
-    let checks = t.checks.iter().map(|c| Constraint { name: c.name.clone(), column: c.col.as_ref().map(|n| colid(t, n)).unwrap_or(0), definition: parenthesized(&c.text) }).collect();
+    let checks = t.checks.iter().map(|c| Constraint { name: c.name.clone(), column: c.col.as_ref().map(|n| colid(t, n)).unwrap_or(0), definition: parenthesized(&c.text), disabled: !c.enabled }).collect();
     let mut foreign_keys = vec![];
     for f in t.fks.iter() {
         if !f.ref_db.is_empty() && !f.ref_db.eq_ignore_ascii_case(&db.name) {
@@ -197,7 +197,7 @@ fn table_meta(db: &Database, t: &Table, schema_ids: &HashMap<String, u32>) -> Ta
         if remote.len() != f.cols.len() || remote.contains(&0) {
             continue;
         }
-        foreign_keys.push(ForeignKey { name: f.name.clone(), columns: f.cols.iter().zip(remote).map(|(l, r)| (*l as u32 + 1, r)).collect(), ref_table: rt.object_id as u32, cascade_delete: f.on_delete.eq_ignore_ascii_case("CASCADE"), unknown_flags: 0 });
+        foreign_keys.push(ForeignKey { name: f.name.clone(), columns: f.cols.iter().zip(remote).map(|(l, r)| (*l as u32 + 1, r)).collect(), ref_table: rt.object_id as u32, on_delete: action_code(&f.on_delete), on_update: action_code(&f.on_update), disabled: !f.enabled, unknown_flags: 0 });
     }
     let xml_indexes = t.xml_indexes.iter().map(|x| XmlIndexMeta { name: x.name.clone(), column: x.col as u32 + 1, primary: x.primary, secondary: x.secondary }).collect();
     let spatial_indexes = t.spatial_indexes.iter().map(|s| (s.name.clone(), s.col as u32 + 1)).collect();
@@ -224,6 +224,12 @@ fn table_meta(db: &Database, t: &Table, schema_ids: &HashMap<String, u32>) -> Ta
         checks,
         fulltext,
     }
+}
+
+/// A referential action as a backup numbers it.
+fn action_code(words: &str) -> u8 {
+    let words = words.replace('_', " ");
+    (1..=3).find(|&a| words.eq_ignore_ascii_case(crate::sqlbak::action_name(a))).unwrap_or(0)
 }
 
 fn modules(db: &Database) -> Vec<ModuleMeta> {

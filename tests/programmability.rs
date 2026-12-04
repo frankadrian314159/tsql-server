@@ -410,3 +410,70 @@ fn a_variable_declared_in_a_block_is_known_to_the_whole_batch() {
     exec(&mut c, "CREATE PROCEDURE p_hoist AS BEGIN IF 1 = 0 BEGIN DECLARE @q INT END SET @q = 7 SELECT @q END");
     assert_eq!(scalar(&mut c, "EXEC p_hoist"), "7");
 }
+
+// ---- syntax found in the modules of a SQL Server database that was restored
+
+#[test]
+fn comparison_operators_may_have_space_inside() {
+    let mut c = conn();
+    assert_eq!(rows(&mut c, "DECLARE @h INT = 12; SELECT CASE WHEN @h > = 12 THEN 'pm' ELSE 'am' END"), vec![vec!["pm"]]);
+    assert_eq!(rows(&mut c, "SELECT IIF(1 < /* c */ = 1, 1, 0), IIF(1 < > 2, 1, 0), IIF(2 >\n= 3, 1, 0)"), vec![vec!["1", "1", "0"]]);
+}
+
+#[test]
+fn a_label_after_a_statement_with_an_optional_operand_is_a_label() {
+    let mut c = conn();
+    assert_eq!(rows(&mut c, "DECLARE @n INT = 0;\nBEGIN TRANSACTION\nretry:\nSET @n += 1\nIF @n < 3 GOTO retry\nCOMMIT TRANSACTION\nfinished:\nSELECT @n, @@TRANCOUNT"), vec![vec!["3", "0"]]);
+    assert_eq!(rows(&mut c, "BEGIN TRAN\nROLLBACK TRANSACTION\nEndSave:\nSELECT @@TRANCOUNT"), vec![vec!["0"]]);
+    exec(&mut c, "CREATE PROCEDURE p AS\nSELECT 1\nRETURN\n\nError:\nSELECT 2");
+    assert_eq!(exec(&mut c, "EXEC p").resultsets().len(), 1);
+}
+
+#[test]
+fn output_is_not_a_reserved_column_name() {
+    let mut c = conn();
+    exec(&mut c, "CREATE TABLE g (Output INT, n INT); INSERT g VALUES (1, 10), (0, 20); UPDATE g SET Output = 1 WHERE n = 20");
+    assert_eq!(rows(&mut c, "SELECT Output, n FROM g WHERE Output = 1 ORDER BY n"), vec![vec!["1", "10"], vec!["1", "20"]]);
+}
+
+#[test]
+fn parenthesised_queries_and_joins_that_start_with_a_derived_table() {
+    let mut c = conn();
+    exec(&mut c, "CREATE TABLE t (a INT); INSERT t VALUES (1), (2), (3); CREATE TABLE u (a INT); INSERT u VALUES (2)");
+    assert_eq!(rows(&mut c, "SELECT a FROM t WHERE a IN ((SELECT a FROM t) EXCEPT (SELECT a FROM u)) ORDER BY a"), vec![vec!["1"], vec!["3"]]);
+    // without a set operator the parentheses are a list of values
+    assert_eq!(rows(&mut c, "SELECT a FROM t WHERE a IN ((SELECT 1), (SELECT 3)) ORDER BY a"), vec![vec!["1"], vec!["3"]]);
+    assert_eq!(rows(&mut c, "SELECT a FROM t WHERE a IN ((1), 2) ORDER BY a"), vec![vec!["1"], vec!["2"]]);
+    assert_eq!(rows(&mut c, "SELECT x.a, u.a, t.a FROM ((SELECT a FROM t) x JOIN u ON u.a = x.a) LEFT JOIN t ON t.a = x.a"), vec![vec!["2", "2", "2"]]);
+    // names with the schema left out, and the old `::` form of a system function's name
+    assert_eq!(rows(&mut c, "SELECT .t.a FROM t INNER JOIN u ON .u.a = t.a"), vec![vec!["2"]]);
+    exec(&mut c, "CREATE PROCEDURE p AS SELECT stmt = text FROM ::fn_get_sql(0x00)");
+}
+
+#[test]
+fn alter_table_disables_and_enables_triggers() {
+    let mut c = conn();
+    exec(&mut c, "CREATE TABLE t (a INT); CREATE TABLE log (n INT)");
+    exec(&mut c, "CREATE TRIGGER trg ON t AFTER INSERT AS INSERT log VALUES (1)");
+    exec(&mut c, "ALTER TABLE t DISABLE TRIGGER ALL; INSERT t VALUES (1)");
+    assert_eq!(scalar(&mut c, "SELECT COUNT(*) FROM log"), "0");
+    exec(&mut c, "ALTER TABLE t ENABLE TRIGGER trg; INSERT t VALUES (2)");
+    assert_eq!(scalar(&mut c, "SELECT COUNT(*) FROM log"), "1");
+    exec(&mut c, "ALTER TABLE t DISABLE TRIGGER trg\nINSERT t VALUES (3)");
+    assert_eq!(scalar(&mut c, "SELECT COUNT(*) FROM log"), "1");
+    // a table without triggers
+    exec(&mut c, "ALTER TABLE log DISABLE TRIGGER ALL;");
+}
+
+#[test]
+fn assembly_statements_do_nothing_but_warn() {
+    let mut c = conn();
+    assert_eq!(msgs(&mut c, "CREATE ASSEMBLY a AUTHORIZATION dbo FROM 'c:/a.dll' WITH PERMISSION_SET = UNSAFE"), vec!["Warning: CREATE ASSEMBLY a was ignored: CLR assemblies are not supported."]);
+    assert_eq!(msgs(&mut c, "ALTER ASSEMBLY a WITH PERMISSION_SET = SAFE, UNCHECKED DATA")[0], "Warning: ALTER ASSEMBLY a was ignored: CLR assemblies are not supported.");
+    assert_eq!(msgs(&mut c, "DROP ASSEMBLY IF EXISTS a, [b] WITH NO DEPENDENTS;"), vec!["Warning: DROP ASSEMBLY a, b was ignored: CLR assemblies are not supported."]);
+    // in a procedure, and in dynamic SQL that it runs
+    exec(&mut c, "CREATE PROCEDURE load AS BEGIN DROP ASSEMBLY ServerProcedures; DECLARE @s NVARCHAR(200) = N'CREATE ASSEMBLY ServerProcedures FROM 0x4D5A'; EXEC (@s); SELECT 1 AS done END");
+    let r = exec(&mut c, "EXEC load");
+    assert_eq!(r.messages().len(), 2, "{:?}", r.messages());
+    assert_eq!(r.resultsets().len(), 1);
+}

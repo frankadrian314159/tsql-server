@@ -128,7 +128,10 @@ READ_COMMITTED_SNAPSHOT`; temp tables and table variables. DDL is transactional.
 **Programmability** — variables, `IF/ELSE`, `WHILE`, `GOTO`, `TRY…CATCH` with `ERROR_*()`, `THROW`, `RAISERROR`,
 `PRINT`, procedures (`OUTPUT`, defaults, return codes, table-valued parameters), `EXEC('…')`, `sp_executesql`,
 cursors, `BEGIN TRAN` / `COMMIT` / `ROLLBACK` / `SAVE TRAN`, `SET XACT_ABORT`, `SET NOCOUNT`,
-`SET TRANSACTION ISOLATION LEVEL`, `SET LOCK_TIMEOUT`, `USE`, `CHECKPOINT`, `GO [n]`.
+`SET TRANSACTION ISOLATION LEVEL`, `SET LOCK_TIMEOUT`, `USE`, `CHECKPOINT`, `GO [n]`. There is no CLR: `CREATE`, `ALTER`
+and `DROP ASSEMBLY` do nothing but print a warning (so scripts and procedures that load assemblies can still be run and
+restored), and CLR objects themselves cannot be created. Older forms found in long-lived databases are accepted too:
+`> =` with space inside the operator, `::fn_name()`, `.table.column`, and `OUTPUT` as a column name.
 
 **Data types** — `bit`, `tinyint`, `smallint`, `int`, `bigint`, `decimal/numeric(p,s)` (to 38 digits), `money`,
 `smallmoney`, `float`, `real`, `char`, `varchar`, `nchar`, `nvarchar` (`max`), `text`, `ntext`, `binary`, `varbinary`,

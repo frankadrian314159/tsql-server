@@ -147,7 +147,8 @@ What comes over:
   build anything (see [optimizer.md](optimizer.md#xml-indexes)); in the sample, 8 of 8 are created;
 * `text`, `ntext` and `image` values, and `sql_variant` values of the types that are decoded (see below);
 * `PRIMARY KEY` and `UNIQUE` constraints, clustered and nonclustered indexes (unique, with `INCLUDE` columns), `FOREIGN KEY`
-  constraints (`ON DELETE CASCADE` is read; see below), `DEFAULT` and `CHECK` constraints, with their names. In the sample:
+  constraints (with their `ON DELETE` and `ON UPDATE` actions, see below), `DEFAULT` and `CHECK` constraints, with their names;
+  a foreign key or check constraint that is disabled is created disabled. In the sample:
   72 keys, 89 indexes, 90 foreign keys, 152 defaults and 89 checks, as many as the catalog lists.
 
 What does not:
@@ -159,8 +160,9 @@ What does not:
   is no hash index), and filtered indexes lose their filter (their definition is not read);
 * XML schema collections and the typed xml columns that use them: the collections are stored as compiled components, not as
   XSD text, and are not read, so such columns come over as untyped `xml` (their values are read as before);
-* referential actions other than `ON DELETE CASCADE` (the other bits of the status of a foreign key are not decoded, and
-  a warning names a key that has any), descending key columns are read from a bit that no index of the sample uses
+* whether a constraint is trusted (`is_not_trusted`); a foreign key with a status bit that is not decoded is created and
+  named in a warning;
+* descending key columns are read from a bit that no index of the sample uses
   (unverified);
 * a computed column whose expression this server cannot create: the table is then created without its computed columns and
   a warning says why. `hierarchyid` columns import as `hierarchyid`, with their methods (see [datatypes.md](hierarchyid.md)),
@@ -233,7 +235,7 @@ maps are minimal (no IAM pages, an all-zero GAM and SGAM), pages carry no checks
 configuration stream `MQCI` is a simplified one, and statistics are absent. What the reader cannot read is not written
 either: sequences, synonyms, users, roles and
 permissions, XML schema collections (typed `xml` columns come back untyped), row-level security, the filter of a filtered
-index, the tessellation settings of a spatial index, and the referential actions other than `ON DELETE CASCADE`. A check
+index and the tessellation settings of a spatial index. A check
 constraint or default written without the outer parentheses that SQL Server keeps comes back with them. `sql_variant` values
 of types `decimal`, `time`, `datetime2` and `datetimeoffset` are written as NULL (the reader cannot read them either; a message
 on stderr counts them). A database of more than about 4 GB (one allocation interval) is refused. The pages are written to a
@@ -287,16 +289,21 @@ pages in file order; the page number of each is in its own header (offset 32), s
   `pid` and, for defaults and column checks, the column in `intprop`. The text of a default or check is in `sysobjvalues`
   (class 1, `objid` the constraint) in 8-bit characters; the text of a computed column is class 2 with the table in `objid` and
   the column in `subobjid`. A foreign key's columns are in `syssingleobjrefs`: class 27 gives the referenced table, 28 and 29
-  the columns of the key in the referencing and the referenced table (`depsubid` is the position). The status bit 0x4000 of a
-  foreign key is `ON DELETE CASCADE`.
+  the columns of the key in the referencing and the referenced table (`depsubid` is the position). Status bits of a check or
+  foreign key: 0x4 the name was generated, 0x100 disabled, 0x400 not trusted; a foreign key also has its `ON UPDATE` action
+  in 0x3000 and its `ON DELETE` action in 0xC000 (0 `NO ACTION`, 1 `CASCADE`, 2 `SET NULL`, 3 `SET DEFAULT`). These were worked
+  out from two databases, not from a specification, and none has a key with an `ON UPDATE` action, so those two bits are
+  inferred from the place of the `ON DELETE` ones. To check, compare with
+  `SELECT name, delete_referential_action_desc, update_referential_action_desc FROM sys.foreign_keys` on the source server.
 * **Large values** (`src/sqlbak.rs`, `lob`): a variable-length column whose end offset has the high bit set holds a pointer
   instead of the value. A pointer of 16 bytes (`text`, `ntext` and `image` columns, and `(max)` types kept out of the row) is a
   timestamp, page, file and slot, and leads to a record in a text page. A longer pointer has a 12-byte header whose first byte
   is the type (4 a large value, 2 row overflow) and then 12-byte links (cumulative size, page, file, slot). The records of text
   pages are told apart by a type after the 4-byte record header and 8-byte blob id: 3 a data fragment (the data from byte 14,
   up to 8,040 bytes), 0 a small value in its root (length at 14, data at 20), 2 an internal node (20 bytes of header, then
-  16-byte links) and 5 a root (24 bytes of header, with the number of links at 16, then 12-byte links). The data of the
-  fragments in order is the value. The file number of a link is followed, so large values in a second data file are found.
+  16-byte links) and 5 a root (24 bytes of header, then 12-byte links). Roots and internal nodes have the room for links at
+  14, the number in use at 16 (both 16 bits) and the level at 18; the slots after the ones in use hold leftovers and are not
+  followed. The data of the fragments in order is the value. The file number of a link is followed, so large values in a second data file are found.
   **How far each form is checked:** type 4 and the 16-byte pointers to roots and fragments were checked on the sample (XML
   values, and the 100-odd pointers of its system tables, object 145). Row overflow, small roots and other data files are
   built from knowledge of the format and tested only on hand-made pages: the sample has no user column of these forms. A

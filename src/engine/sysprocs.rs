@@ -306,7 +306,7 @@ impl<'a> Engine<'a> {
                     if !same(&fk_name, &t.name) || !same(&fk_owner, &t.schema) {
                         continue;
                     }
-                    for f in &t.fks {
+                    for f in t.catalog_fks() {
                         let Some(Object::Table(p)) = db.objects.get(&f.ref_key) else { continue };
                         if !same(&pk_name, &p.name) || !same(&pk_owner, &p.schema) {
                             continue;
